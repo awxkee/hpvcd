@@ -34,7 +34,7 @@ pub(crate) static DST4: [[i32; 4]; 4] = [
     [55, -84, 74, -29],
 ];
 
-const DEQUANT_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
+static DEQUANT_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
 
 /// Coefficient/residual storage element: `i16` for 8-bit depth, `i32` for 10/12-bit.
 /// Butterfly accumulators are always i32; this only picks the in/out storage width.

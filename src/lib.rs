@@ -466,7 +466,7 @@ fn optional_auxiliary<T>(result: Result<T, DecodeError>) -> Result<Option<T>, De
     }
 }
 
-/// Decode the optional alpha auxiliary item (`auxl`) into a luma-only plane,
+/// Decode the optional alpha auxiliary image (`auxl`) into a luma-only plane,
 /// applying the alpha HEVC conformance-window offset. `clap` is intentionally
 /// not applied here.
 fn decode_alpha_plane_native(
@@ -476,9 +476,25 @@ fn decode_alpha_plane_native(
     dw: usize,
     dh: usize,
 ) -> Result<Option<SamplePlane>, DecodeError> {
-    let Some(alpha) = heif.alpha.as_ref() else {
-        return Ok(None);
-    };
+    match heif.alpha.as_ref() {
+        None => Ok(None),
+        Some(heif::HeifImageSource::Item(alpha)) => {
+            decode_alpha_item_native(decoder, file, alpha, dw, dh)
+        }
+        Some(heif::HeifImageSource::Grid(grid)) => {
+            decode_alpha_grid_native(decoder, file, grid, dw, dh)
+        }
+    }
+}
+
+/// Alpha stored as one coded HEVC item covering the whole image.
+fn decode_alpha_item_native(
+    decoder: &Decoder,
+    file: &[u8],
+    alpha: &heif::HeifItem,
+    dw: usize,
+    dh: usize,
+) -> Result<Option<SamplePlane>, DecodeError> {
     if alpha.hvcc.is_empty() {
         return Ok(None);
     }
@@ -525,6 +541,37 @@ fn decode_alpha_plane_native(
         )?),
     };
     Ok(Some(plane))
+}
+
+/// Alpha stored as tiles: an alpha `grid` item, or one alpha auxiliary per tile
+/// of a tiled primary. The tiles are stitched exactly like color tiles and the
+/// luma plane of the result is the alpha plane.
+fn decode_alpha_grid_native(
+    decoder: &Decoder,
+    file: &[u8],
+    grid: &heif::GridInfo,
+    dw: usize,
+    dh: usize,
+) -> Result<Option<SamplePlane>, DecodeError> {
+    fn fit<T: Copy + Default>(
+        plane: PlaneBuffer<T>,
+        dw: usize,
+        dh: usize,
+    ) -> Result<PlaneBuffer<T>, DecodeError> {
+        let (width, height) = (plane.width(), plane.height());
+        if width == dw && height == dh {
+            return Ok(plane);
+        }
+        plane_window(plane.into_tight()?, width, height, 0, 0, dw, dh)
+    }
+
+    let Some(decoded) = optional_auxiliary(decode_native_grid_image(decoder, file, grid))? else {
+        return Ok(None);
+    };
+    Ok(Some(match decoded.planes {
+        YuvBuffer::U8(planes) => SamplePlane::U8(fit(planes.y, dw, dh)?),
+        YuvBuffer::U16(planes) => SamplePlane::U16(fit(planes.y, dw, dh)?),
+    }))
 }
 
 /// Decode alpha for display-ready RGB output and tightly pack the visible rows.
