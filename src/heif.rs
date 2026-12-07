@@ -38,7 +38,7 @@ const APPLE_HDR_GAIN_MAP_URN: &[u8] = b"urn:com:apple:photo:2020:aux:hdrgainmap"
 /// Parsed image item — enough to decode one HEIF image item.
 #[derive(Debug, Clone)]
 pub(crate) struct HeifItem {
-    pub(crate) _item_id: u16,
+    pub(crate) item_id: u16,
     /// Absolute file offset of the HEVC sample bytes.
     pub(crate) data_offset: u64,
     /// Length in bytes.
@@ -79,8 +79,8 @@ pub(crate) struct GridInfo {
     pub(crate) color: ColorMetadata,
 }
 
-/// Coded image backing an auxiliary item. Apple gain maps may be a single
-/// `hvc1` item or a tiled `grid`, just like the primary image.
+/// Coded image backing an auxiliary item. Alpha planes and Apple gain maps may
+/// be a single `hvc1` item or a tiled `grid`, just like the primary image.
 #[derive(Debug)]
 pub(crate) enum HeifImageSource {
     Item(HeifItem),
@@ -113,8 +113,11 @@ pub(crate) struct HeifFile {
     /// Whether a recognized alpha auxiliary item is present and has HEVC
     /// configuration. The full item is loaded only when requested.
     pub(crate) has_alpha: bool,
-    /// Alpha auxiliary item loaded for decoding, if requested and present.
-    pub(crate) alpha: Option<HeifItem>,
+    /// Alpha auxiliary image loaded for decoding, if requested and present.
+    /// A tiled primary usually carries tiled alpha: either the alpha item is a
+    /// `grid` itself, or every primary tile has its own alpha auxiliary, which
+    /// is exposed here as a grid with the primary's layout.
+    pub(crate) alpha: Option<HeifImageSource>,
     /// Whether an Apple HDR gain-map auxiliary item is present.
     pub(crate) has_gain_map: bool,
     /// Gain-map auxiliary image loaded for decoding, if requested and present.
@@ -353,7 +356,8 @@ pub(crate) fn parse(
 
     // Parse iref: find auxl (auxiliary images — alpha/depth/gainmap/etc.), cdsc
     // (metadata describing an image), and dimg (grid tiles) references.
-    let mut auxl_items: Vec<u16> = Vec::new();
+    // auxl: (auxiliary item id, [images it is auxiliary to])
+    let mut auxl_items: Vec<(u16, Vec<u16>)> = Vec::new();
     // cdsc: from=metadata item id -> to=[described image ids]
     let mut cdsc_map: HashMap<u16, Vec<u16>> = HashMap::new();
     // dimg: from=grid_item_id → to=[tile1, tile2, ...]
@@ -368,22 +372,23 @@ pub(crate) fn parse(
             }
             let fourcc = &rest[pos + 4..pos + 8];
             let from_id = read_u16(rest, pos + 8).unwrap_or(0);
+            // Referenced item ids, confined to this reference box so a bogus
+            // count cannot read (and multiply) the boxes that follow it.
+            let targets = || -> Vec<u16> {
+                let reference = &rest[pos..pos + bsz];
+                let n = read_u16(reference, 10).unwrap_or(0) as usize;
+                (0..n)
+                    .map_while(|i| read_u16(reference, 12 + i * 2))
+                    .collect()
+            };
             if fourcc == b"auxl" {
-                auxl_items.push(from_id);
+                auxl_items.push((from_id, targets()));
             }
             if fourcc == b"cdsc" {
-                let n = read_u16(rest, pos + 10).unwrap_or(0) as usize;
-                let to: Vec<u16> = (0..n)
-                    .filter_map(|i| read_u16(rest, pos + 12 + i * 2))
-                    .collect();
-                cdsc_map.insert(from_id, to);
+                cdsc_map.insert(from_id, targets());
             }
             if fourcc == b"dimg" {
-                let n = read_u16(rest, pos + 10).unwrap_or(0) as usize;
-                let to: Vec<u16> = (0..n)
-                    .filter_map(|i| read_u16(rest, pos + 12 + i * 2))
-                    .collect();
-                dimg_map.insert(from_id, to);
+                dimg_map.insert(from_id, targets());
             }
             pos += bsz;
         }
@@ -420,21 +425,68 @@ pub(crate) fn parse(
         let p = build_item(pitm, &extents, &props, &prop_assoc, false, file, limits)?;
         (p, None)
     };
-    // Among all auxiliary items, keep only the one whose `auxC` type is genuine
-    // alpha. iPhone HEICs attach many `auxl` items (HDR gain map, depth, portrait
-    // matte, …); treating one of those as an alpha plane would corrupt the output.
-    let alpha_item = auxl_items
-        .iter()
-        .copied()
-        .find(|&id| item_is_alpha(id, &props, &prop_assoc));
-    let has_alpha = alpha_item
-        .map(|item_id| item_has_property(item_id, b"hvcC", &props, &prop_assoc))
-        .unwrap_or(false);
-    let alpha = if options.load_alpha {
-        alpha_item
-            .and_then(|aid| build_item(aid, &extents, &props, &prop_assoc, true, file, limits).ok())
-    } else {
-        None
+    // Among all auxiliary items, keep only alpha (`auxC` type) that belongs to
+    // the primary image. iPhone HEICs attach many `auxl` items (HDR gain map,
+    // depth, portrait matte, …), and an alpha auxiliary may also describe a
+    // thumbnail or a single grid tile; treating any of those as the primary's
+    // alpha plane would corrupt the output.
+    let alpha_source = find_alpha_source(
+        pitm,
+        grid.as_ref(),
+        &auxl_items,
+        &item_types,
+        &props,
+        &prop_assoc,
+    );
+    let has_hvcc = |item_id: u16| item_has_property(item_id, b"hvcC", &props, &prop_assoc);
+    let has_alpha = match &alpha_source {
+        None => false,
+        Some(AlphaSource::Item(item_id)) => has_hvcc(*item_id),
+        Some(AlphaSource::Grid(grid_id)) => dimg_map
+            .get(grid_id)
+            .is_some_and(|tiles| tiles.iter().any(|&tile| has_hvcc(tile))),
+        Some(AlphaSource::PrimaryTiles(tiles)) => tiles.iter().all(|&tile| has_hvcc(tile)),
+    };
+    let alpha = match alpha_source {
+        Some(source) if options.load_alpha => match source {
+            AlphaSource::Item(item_id) => {
+                build_item(item_id, &extents, &props, &prop_assoc, true, file, limits)
+                    .ok()
+                    .map(HeifImageSource::Item)
+            }
+            AlphaSource::Grid(grid_id) => parse_grid_item(
+                grid_id,
+                &extents,
+                &dimg_map,
+                &props,
+                &prop_assoc,
+                file,
+                limits,
+            )
+            .ok()
+            .filter(|alpha_grid| !alpha_grid.tiles.is_empty())
+            .map(HeifImageSource::Grid),
+            AlphaSource::PrimaryTiles(tile_ids) => grid.as_ref().and_then(|primary_grid| {
+                // Same order as the primary tiles, so the primary's layout
+                // places every alpha tile over the color tile it belongs to.
+                let tiles = tile_ids
+                    .iter()
+                    .map(|&tile| {
+                        build_item(tile, &extents, &props, &prop_assoc, true, file, limits).ok()
+                    })
+                    .collect::<Option<Vec<HeifItem>>>()?;
+                Some(HeifImageSource::Grid(GridInfo {
+                    rows: primary_grid.rows,
+                    cols: primary_grid.cols,
+                    output_width: primary_grid.output_width,
+                    output_height: primary_grid.output_height,
+                    tiles,
+                    orientation: Orientation::Normal,
+                    color: ColorMetadata::default(),
+                }))
+            }),
+        },
+        _ => None,
     };
 
     // Apple HDR gain maps use a dedicated auxC URN. The auxiliary itself may
@@ -442,7 +494,7 @@ pub(crate) fn parse(
     // the latter), so preserve that distinction for the decode layer.
     let gain_map_item = auxl_items
         .iter()
-        .copied()
+        .map(|(id, _)| *id)
         .find(|&id| item_is_gain_map(id, &props, &prop_assoc));
     let has_gain_map = gain_map_item.is_some();
     let gain_map = if options.load_gain_map {
@@ -751,6 +803,61 @@ fn item_is_alpha(item_id: u16, props: &[Prop], prop_assoc: &PropertyAssociations
         || aux_type == Some(b"urn:mpeg:hevc:2015:auxid:1")
 }
 
+/// Where the primary image's alpha plane is stored.
+enum AlphaSource {
+    /// One coded alpha item covering the whole primary image.
+    Item(u16),
+    /// An alpha `grid` item covering the whole primary image.
+    Grid(u16),
+    /// One alpha item per tile of the primary grid, in primary tile order.
+    PrimaryTiles(Vec<u16>),
+}
+
+/// Locate the alpha auxiliary of the primary image.
+///
+/// An `auxl` reference names the image the auxiliary belongs to, so only alpha
+/// that targets the primary item is used directly. Encoders that cut an image
+/// into tiles (libheif `--cut-tiles`) leave the grid item without an alpha
+/// auxiliary and attach one to every tile instead; that only counts when all
+/// tiles have one.
+fn find_alpha_source(
+    pitm: u16,
+    primary_grid: Option<&GridInfo>,
+    auxl_items: &[(u16, Vec<u16>)],
+    item_types: &HashMap<u16, [u8; 4]>,
+    props: &[Prop],
+    prop_assoc: &PropertyAssociations,
+) -> Option<AlphaSource> {
+    // image item id -> its first alpha auxiliary
+    let mut alpha_of: HashMap<u16, u16> = HashMap::new();
+    for (aux_id, targets) in auxl_items {
+        if !item_is_alpha(*aux_id, props, prop_assoc) {
+            continue;
+        }
+        for &target in targets {
+            alpha_of.entry(target).or_insert(*aux_id);
+        }
+    }
+
+    if let Some(&alpha_id) = alpha_of.get(&pitm) {
+        return Some(if item_types.get(&alpha_id) == Some(b"grid") {
+            AlphaSource::Grid(alpha_id)
+        } else {
+            AlphaSource::Item(alpha_id)
+        });
+    }
+
+    let tiles = &primary_grid?.tiles;
+    if tiles.is_empty() {
+        return None;
+    }
+    tiles
+        .iter()
+        .map(|tile| alpha_of.get(&tile.item_id).copied())
+        .collect::<Option<Vec<u16>>>()
+        .map(AlphaSource::PrimaryTiles)
+}
+
 fn item_is_gain_map(item_id: u16, props: &[Prop], prop_assoc: &PropertyAssociations) -> bool {
     item_aux_type(item_id, props, prop_assoc) == Some(APPLE_HDR_GAIN_MAP_URN)
 }
@@ -954,7 +1061,7 @@ fn read_item_color(
 /// A zeroed-out placeholder HeifItem used when a tile or grid item is missing.
 fn build_fallback_item(item_id: u16) -> HeifItem {
     HeifItem {
-        _item_id: item_id,
+        item_id,
         data_offset: 0,
         data_length: 0,
         hvcc: vec![],
@@ -1098,7 +1205,7 @@ fn build_item(
     }
 
     Ok(HeifItem {
-        _item_id: item_id,
+        item_id,
         data_offset: offset,
         data_length: length,
         hvcc,
@@ -1238,6 +1345,190 @@ mod tests {
 
         assert!(item_is_gain_map(7, &props, &assoc));
         assert!(!item_is_alpha(7, &props, &assoc));
+    }
+
+    const ALPHA_URN: &[u8] = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha";
+
+    /// Build a minimal HEIF container whose primary item is item 1.
+    ///
+    /// Every item gets its own 8-byte payload; a `grid` item's payload is the
+    /// descriptor of a 1x2 grid with a 16x8 output. Three properties exist:
+    /// 1 = color `hvcC`, 2 = alpha `hvcC`, 3 = alpha `auxC`.
+    fn container(
+        items: &[(u16, &[u8; 4])],
+        refs: &[(&[u8; 4], u16, &[u16])],
+        assoc: &[(u16, &[u8])],
+    ) -> Vec<u8> {
+        let fullbox = |fourcc: &[u8; 4], body: &[u8]| {
+            let mut payload = vec![0u8; 4];
+            payload.extend_from_slice(body);
+            boxed(fourcc, &payload)
+        };
+
+        let ftyp = boxed(b"ftyp", b"heic");
+        let mdat_start = (ftyp.len() + 8) as u32;
+        let mut mdat = Vec::new();
+        let mut iinf = (items.len() as u16).to_be_bytes().to_vec();
+        let mut iloc = vec![0x44, 0x00];
+        iloc.extend_from_slice(&(items.len() as u16).to_be_bytes());
+        for (index, &(id, kind)) in items.iter().enumerate() {
+            mdat.extend_from_slice(if kind == b"grid" {
+                &[0, 0, 0, 1, 0, 16, 0, 8]
+            } else {
+                &[0; 8]
+            });
+
+            let mut infe = id.to_be_bytes().to_vec();
+            infe.extend_from_slice(&[0, 0]);
+            infe.extend_from_slice(kind);
+            infe.push(0);
+            iinf.extend_from_slice(&fullbox(b"infe", &infe));
+
+            iloc.extend_from_slice(&id.to_be_bytes());
+            iloc.extend_from_slice(&[0, 0, 0, 1]); // data reference, one extent
+            iloc.extend_from_slice(&(mdat_start + 8 * index as u32).to_be_bytes());
+            iloc.extend_from_slice(&8u32.to_be_bytes());
+        }
+
+        let mut iref = Vec::new();
+        for &(kind, from, to) in refs {
+            let mut body = from.to_be_bytes().to_vec();
+            body.extend_from_slice(&(to.len() as u16).to_be_bytes());
+            for id in to {
+                body.extend_from_slice(&id.to_be_bytes());
+            }
+            iref.extend_from_slice(&boxed(kind, &body));
+        }
+
+        let mut auxc = vec![0u8; 4];
+        auxc.extend_from_slice(ALPHA_URN);
+        auxc.push(0);
+        let mut ipco = boxed(b"hvcC", b"color");
+        ipco.extend_from_slice(&boxed(b"hvcC", b"alpha"));
+        ipco.extend_from_slice(&boxed(b"auxC", &auxc));
+        let mut ipma = (assoc.len() as u32).to_be_bytes().to_vec();
+        for &(id, indices) in assoc {
+            ipma.extend_from_slice(&id.to_be_bytes());
+            ipma.push(indices.len() as u8);
+            ipma.extend_from_slice(indices);
+        }
+        let mut iprp = boxed(b"ipco", &ipco);
+        iprp.extend_from_slice(&fullbox(b"ipma", &ipma));
+
+        let mut meta = fullbox(b"pitm", &1u16.to_be_bytes());
+        meta.extend_from_slice(&fullbox(b"iinf", &iinf));
+        meta.extend_from_slice(&fullbox(b"iloc", &iloc));
+        meta.extend_from_slice(&fullbox(b"iref", &iref));
+        meta.extend_from_slice(&boxed(b"iprp", &iprp));
+
+        let mut file = ftyp;
+        file.extend_from_slice(&boxed(b"mdat", &mdat));
+        file.extend_from_slice(&fullbox(b"meta", &meta));
+        file
+    }
+
+    fn parse_with_alpha(file: &[u8]) -> HeifFile {
+        parse(
+            file,
+            &ParseLimits::default(),
+            HeifParseOptions {
+                load_alpha: true,
+                load_gain_map: false,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn per_tile_alpha_of_a_grid_primary_becomes_an_alpha_grid() {
+        // libheif `--cut-tiles`: the grid has no alpha auxiliary of its own,
+        // every tile has one. The `auxl` boxes are deliberately out of tile
+        // order: the alpha grid must follow the primary's tile order.
+        let file = container(
+            &[
+                (1, b"grid"),
+                (2, b"hvc1"),
+                (3, b"hvc1"),
+                (4, b"hvc1"),
+                (5, b"hvc1"),
+            ],
+            &[
+                (b"dimg", 1, &[2, 4]),
+                (b"auxl", 5, &[4]),
+                (b"auxl", 3, &[2]),
+            ],
+            &[(2, &[1]), (4, &[1]), (3, &[2, 3]), (5, &[2, 3])],
+        );
+        let heif = parse_with_alpha(&file);
+
+        assert!(heif.has_alpha);
+        let Some(HeifImageSource::Grid(alpha)) = &heif.alpha else {
+            panic!("expected tiled alpha, got {:?}", heif.alpha);
+        };
+        assert_eq!((alpha.rows, alpha.cols), (1, 2));
+        assert_eq!((alpha.output_width, alpha.output_height), (16, 8));
+        let ids: Vec<u16> = alpha.tiles.iter().map(|tile| tile.item_id).collect();
+        assert_eq!(ids, [3, 5]);
+        assert!(alpha.tiles.iter().all(|tile| tile.hvcc == b"alpha"));
+    }
+
+    #[test]
+    fn grid_primary_without_alpha_on_every_tile_has_no_alpha() {
+        let file = container(
+            &[(1, b"grid"), (2, b"hvc1"), (3, b"hvc1"), (4, b"hvc1")],
+            &[(b"dimg", 1, &[2, 4]), (b"auxl", 3, &[2])],
+            &[(2, &[1]), (4, &[1]), (3, &[2, 3])],
+        );
+        let heif = parse_with_alpha(&file);
+
+        assert!(!heif.has_alpha);
+        assert!(heif.alpha.is_none());
+    }
+
+    #[test]
+    fn alpha_grid_item_of_a_grid_primary_is_loaded_as_a_grid() {
+        let file = container(
+            &[
+                (1, b"grid"),
+                (2, b"hvc1"),
+                (3, b"hvc1"),
+                (4, b"grid"),
+                (5, b"hvc1"),
+                (6, b"hvc1"),
+            ],
+            &[
+                (b"dimg", 1, &[2, 3]),
+                (b"dimg", 4, &[5, 6]),
+                (b"auxl", 4, &[1]),
+            ],
+            &[(2, &[1]), (3, &[1]), (4, &[3]), (5, &[2]), (6, &[2])],
+        );
+        let heif = parse_with_alpha(&file);
+
+        assert!(heif.has_alpha);
+        let Some(HeifImageSource::Grid(alpha)) = &heif.alpha else {
+            panic!("expected tiled alpha, got {:?}", heif.alpha);
+        };
+        let ids: Vec<u16> = alpha.tiles.iter().map(|tile| tile.item_id).collect();
+        assert_eq!(ids, [5, 6]);
+    }
+
+    #[test]
+    fn alpha_must_target_the_primary_item() {
+        // Item 3 is the alpha of item 2 (a thumbnail, say), not of the primary.
+        let items: &[(u16, &[u8; 4])] = &[(1, b"hvc1"), (2, b"hvc1"), (3, b"hvc1")];
+        let assoc: &[(u16, &[u8])] = &[(1, &[1]), (2, &[1]), (3, &[2, 3])];
+
+        let other = parse_with_alpha(&container(items, &[(b"auxl", 3, &[2])], assoc));
+        assert!(!other.has_alpha);
+        assert!(other.alpha.is_none());
+
+        let primary = parse_with_alpha(&container(items, &[(b"auxl", 3, &[1])], assoc));
+        assert!(primary.has_alpha);
+        let Some(HeifImageSource::Item(alpha)) = &primary.alpha else {
+            panic!("expected single-item alpha, got {:?}", primary.alpha);
+        };
+        assert_eq!(alpha.item_id, 3);
     }
 
     #[test]
