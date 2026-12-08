@@ -290,17 +290,30 @@ impl Shared {
     }
 }
 
+/// `false` where the platform cannot start threads: WebAssembly built without
+/// the `atomics` target feature (the usual browser / Web Worker build), where
+/// `std::thread::spawn` always fails.
+const CAN_SPAWN_THREADS: bool = !cfg!(all(target_family = "wasm", not(target_feature = "atomics")));
+
 /// A persistent work-stealing thread pool.
 pub(crate) struct ThreadPool {
     shared: Arc<Shared>,
     workers: Vec<JoinHandle<()>>,
+    /// Degree of parallelism reported to callers. Equals `workers.len()`,
+    /// except on platforms without threads, where it is 1 with no workers.
+    threads: usize,
     round_robin: AtomicUsize,
 }
 
 impl ThreadPool {
     /// Build a pool with `threads` workers (clamped to at least 1).
+    ///
+    /// On a platform without threads no worker is started and the pool reports
+    /// a single thread, whatever was asked for: callers then take their serial
+    /// paths, and any job that is still submitted runs on the thread waiting in
+    /// [`ThreadPool::scope`], which drains the queues itself.
     pub(crate) fn new(threads: usize) -> Self {
-        let threads = threads.max(1);
+        let threads = if CAN_SPAWN_THREADS { threads.max(1) } else { 1 };
         let mut deques = Vec::with_capacity(threads);
         for _ in 0..threads {
             deques.push(Deque::new());
@@ -315,8 +328,9 @@ impl ThreadPool {
             shutdown: AtomicBool::new(false),
         });
 
-        let mut workers = Vec::with_capacity(threads);
-        for id in 0..threads {
+        let worker_count = if CAN_SPAWN_THREADS { threads } else { 0 };
+        let mut workers = Vec::with_capacity(worker_count);
+        for id in 0..worker_count {
             let shared = Arc::clone(&shared);
             let handle = thread::Builder::new()
                 .name(format!("hpvcd-worker-{}", id))
@@ -328,6 +342,7 @@ impl ThreadPool {
         ThreadPool {
             shared,
             workers,
+            threads,
             round_robin: AtomicUsize::new(0),
         }
     }
@@ -339,9 +354,9 @@ impl ThreadPool {
         ThreadPool::new(n)
     }
 
-    /// Number of worker threads.
+    /// Number of worker threads (1 on a platform without threads).
     pub(crate) fn threads(&self) -> usize {
-        self.workers.len()
+        self.threads
     }
 
     /// Submit a `'static` job onto the least-recently-fed worker's deque.
