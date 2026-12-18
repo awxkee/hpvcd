@@ -591,7 +591,7 @@ fn decode_alpha_plane(
 }
 
 impl DecodedGainMapImage {
-    fn apply_orientation(self) -> Result<Self, DecodeError> {
+    fn apply_orientation(self, pool: Option<&threadpool::ThreadPool>) -> Result<Self, DecodeError> {
         let Self {
             width,
             height,
@@ -616,12 +616,16 @@ impl DecodedGainMapImage {
             height: oriented_height,
             chroma_width: oriented_chroma_width,
             chroma_height: oriented_chroma_height,
-            y: rotate_sample_buf(y, width, height, orientation)?,
+            y: rotate_sample_buf(y, width, height, orientation, pool)?,
             cb: cb
-                .map(|plane| rotate_sample_buf(plane, chroma_width, chroma_height, orientation))
+                .map(|plane| {
+                    rotate_sample_buf(plane, chroma_width, chroma_height, orientation, pool)
+                })
                 .transpose()?,
             cr: cr
-                .map(|plane| rotate_sample_buf(plane, chroma_width, chroma_height, orientation))
+                .map(|plane| {
+                    rotate_sample_buf(plane, chroma_width, chroma_height, orientation, pool)
+                })
                 .transpose()?,
             chroma,
             bit_depth,
@@ -636,13 +640,13 @@ fn rotate_sample_buf(
     width: u32,
     height: u32,
     orientation: Orientation,
+    pool: Option<&threadpool::ThreadPool>,
 ) -> Result<SampleBuf, DecodeError> {
+    let (w, h) = (width as usize, height as usize);
     match samples {
-        SampleBuf::U8(samples) => {
-            rotate_luma(width as usize, height as usize, samples, orientation).map(SampleBuf::U8)
-        }
+        SampleBuf::U8(samples) => rotate_luma(w, h, samples, orientation, pool).map(SampleBuf::U8),
         SampleBuf::U16(samples) => {
-            rotate_luma(width as usize, height as usize, samples, orientation).map(SampleBuf::U16)
+            rotate_luma(w, h, samples, orientation, pool).map(SampleBuf::U16)
         }
     }
 }
@@ -768,7 +772,7 @@ fn decode_gain_map(
         color: packed.color,
         orientation: packed.orientation,
     }
-    .apply_orientation()?;
+    .apply_orientation(Some(decoder.pool()))?;
     Ok(Some(GainMap {
         width: decoded.width,
         height: decoded.height,
@@ -935,123 +939,185 @@ impl NativeGridSample for u16 {
     }
 }
 
-fn stitch_native_yuv_band<T: NativeGridSample>(
-    ctx: &YuvGridCtx<'_>,
-    band_row: usize,
-    y_band: &mut [T],
-    cb_band: &mut [T],
-    cr_band: &mut [T],
-) -> Result<(), DecodeError> {
-    for col in 0..ctx.cols {
-        let tile_idx = band_row * ctx.cols + col;
-        let Some(tile) = ctx.tiles.get(tile_idx) else {
+/// Split a row-major plane into per-tile scanline segments: `out[tile][y]` is
+/// the part of output scanline `row * tile_h + y` that grid tile
+/// `row * cols + col` covers. All widths are in samples. The segments are
+/// disjoint, so every tile can be filled by a different worker, and their
+/// lengths are already clipped to the plane's right and bottom edges.
+fn split_tile_segments<T>(
+    plane: &mut [T],
+    plane_w: usize,
+    tile_w: usize,
+    tile_h: usize,
+    cols: usize,
+    rows: usize,
+) -> Vec<Vec<&mut [T]>> {
+    let mut out: Vec<Vec<&mut [T]>> = (0..cols.saturating_mul(rows)).map(|_| Vec::new()).collect();
+    if plane_w == 0 || tile_w == 0 || tile_h == 0 {
+        return out;
+    }
+    for (y, line) in plane.chunks_exact_mut(plane_w).enumerate() {
+        let row = y / tile_h;
+        if row >= rows {
             break;
-        };
-        let Ok(start) = usize::try_from(tile.data_offset) else {
-            continue;
-        };
-        let Ok(length) = usize::try_from(tile.data_length) else {
-            continue;
-        };
-        let Some(end) = start.checked_add(length) else {
-            continue;
-        };
-        let Some(sample) = ctx.file.get(start..end) else {
-            continue;
-        };
-        let hvcc = if tile.hvcc.is_empty() {
-            ctx.fallback_hvcc
-        } else {
-            &tile.hvcc
-        };
-        if hvcc.is_empty() {
-            continue;
         }
-        let Some((native, _)) =
-            optional_auxiliary(decode_hevc_item_native(sample, hvcc, ctx.exec, None))?
-        else {
-            continue;
-        };
-        let Some(planes) = T::select(&native) else {
-            continue;
-        };
+        for (col, seg) in line.chunks_mut(tile_w).take(cols).enumerate() {
+            out[row * cols + col].push(seg);
+        }
+    }
+    out
+}
 
-        let dst_x = col * ctx.tile_w;
-        let dst_y_base = band_row * ctx.tile_h;
-        let copy_w = ctx.tile_w.min(ctx.out_w.saturating_sub(dst_x));
-        let copy_h = ctx.tile_h.min(ctx.out_h.saturating_sub(dst_y_base));
-        if copy_w == 0 || copy_h == 0 || planes.width == 0 || planes.height == 0 {
+/// Run `fill(index, job)` for every job, one pool job each when `pool` has more
+/// than one thread, else in order on the calling thread. The first error wins.
+/// Grids use one job per tile rather than per tile row, which keeps every
+/// worker busy on grids with fewer tile rows than threads.
+fn for_each_job<J, F>(
+    pool: Option<&threadpool::ThreadPool>,
+    jobs: Vec<J>,
+    fill: F,
+) -> Result<(), DecodeError>
+where
+    J: Send,
+    F: Fn(usize, J) -> Result<(), DecodeError> + Send + Sync,
+{
+    let pool = match pool {
+        Some(pool) if pool.threads() > 1 && jobs.len() > 1 => pool,
+        _ => {
+            for (index, job) in jobs.into_iter().enumerate() {
+                fill(index, job)?;
+            }
+            return Ok(());
+        }
+    };
+    let jobs: Vec<std::sync::Mutex<Option<J>>> = jobs
+        .into_iter()
+        .map(|job| std::sync::Mutex::new(Some(job)))
+        .collect();
+    let error = std::sync::Mutex::new(None);
+    threadpool::parallel_for(pool, jobs.len(), |index| {
+        if error.lock().unwrap().is_some() {
+            return;
+        }
+        let Some(job) = jobs[index].lock().unwrap().take() else {
+            return;
+        };
+        if let Err(err) = fill(index, job) {
+            error.lock().unwrap().get_or_insert(err);
+        }
+    });
+    match error.into_inner().unwrap() {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
+/// Decode grid tile `tile_idx` and copy its planes into its scanline segments
+/// (see [`split_tile_segments`]).
+fn stitch_native_yuv_tile<T: NativeGridSample>(
+    ctx: &YuvGridCtx<'_>,
+    tile_idx: usize,
+    y_rows: &mut [&mut [T]],
+    cb_rows: &mut [&mut [T]],
+    cr_rows: &mut [&mut [T]],
+) -> Result<(), DecodeError> {
+    // Nothing of this tile is visible: skip decoding it.
+    if y_rows.is_empty() {
+        return Ok(());
+    }
+    let Some(tile) = ctx.tiles.get(tile_idx) else {
+        return Ok(());
+    };
+    let Ok(start) = usize::try_from(tile.data_offset) else {
+        return Ok(());
+    };
+    let Ok(length) = usize::try_from(tile.data_length) else {
+        return Ok(());
+    };
+    let Some(end) = start.checked_add(length) else {
+        return Ok(());
+    };
+    let Some(sample) = ctx.file.get(start..end) else {
+        return Ok(());
+    };
+    let hvcc = if tile.hvcc.is_empty() {
+        ctx.fallback_hvcc
+    } else {
+        &tile.hvcc
+    };
+    if hvcc.is_empty() {
+        return Ok(());
+    }
+    let Some((native, _)) =
+        optional_auxiliary(decode_hevc_item_native(sample, hvcc, ctx.exec, None))?
+    else {
+        return Ok(());
+    };
+    let Some(planes) = T::select(&native) else {
+        return Ok(());
+    };
+    if planes.width == 0 || planes.height == 0 {
+        return Ok(());
+    }
+
+    let crop_left = ctx.tile_crop_left.min(planes.width - 1);
+    let crop_top = ctx.tile_crop_top.min(planes.height - 1);
+    for (y, dst) in y_rows.iter_mut().enumerate() {
+        let copy_w = dst.len();
+        let src_y = (crop_top + y).min(planes.height - 1);
+        let src_base = src_y * planes.width;
+        if src_base >= planes.y.len() {
             continue;
         }
-        let crop_left = ctx.tile_crop_left.min(planes.width - 1);
-        let crop_top = ctx.tile_crop_top.min(planes.height - 1);
-        for y in 0..copy_h {
-            let dst = &mut y_band[y * ctx.out_w + dst_x..][..copy_w];
-            let src_y = (crop_top + y).min(planes.height - 1);
-            let src_base = src_y * planes.width;
-            if src_base >= planes.y.len() {
-                continue;
-            }
-            let available = (planes.y.len() - src_base).min(planes.width);
-            if available == 0 {
-                continue;
-            }
-            let src_x = crop_left.min(available - 1);
-            let exact = copy_w.min(available - src_x);
-            let (copied, pad) = dst.split_at_mut(exact);
-            copied.copy_from_slice(&planes.y[src_base + src_x..src_base + src_x + exact]);
-            if !pad.is_empty() {
-                pad.fill(planes.y[src_base + src_x + exact - 1]);
-            }
+        let available = (planes.y.len() - src_base).min(planes.width);
+        if available == 0 {
+            continue;
+        }
+        let src_x = crop_left.min(available - 1);
+        let exact = copy_w.min(available - src_x);
+        let (copied, pad) = dst.split_at_mut(exact);
+        copied.copy_from_slice(&planes.y[src_base + src_x..src_base + src_x + exact]);
+        if !pad.is_empty() {
+            pad.fill(planes.y[src_base + src_x + exact - 1]);
+        }
+    }
+
+    if !ctx.has_chroma || planes.cb.is_empty() || planes.cr.is_empty() {
+        return Ok(());
+    }
+    let plane_cw = planes.width.div_ceil(ctx.sub_w);
+    let plane_ch = planes.height.div_ceil(ctx.sub_h);
+    if plane_cw == 0 || plane_ch == 0 {
+        return Ok(());
+    }
+    let crop_left = (ctx.tile_crop_left / ctx.sub_w).min(plane_cw - 1);
+    let crop_top = (ctx.tile_crop_top / ctx.sub_h).min(plane_ch - 1);
+    for (y, (cb_dst, cr_dst)) in cb_rows.iter_mut().zip(cr_rows.iter_mut()).enumerate() {
+        let copy_w = cb_dst.len().min(cr_dst.len());
+        let src_y = (crop_top + y).min(plane_ch - 1);
+        let src_base = src_y * plane_cw;
+        if src_base >= planes.cb.len() || src_base >= planes.cr.len() {
+            continue;
+        }
+        let available = (planes.cb.len() - src_base)
+            .min(plane_cw)
+            .min((planes.cr.len() - src_base).min(plane_cw));
+        if available == 0 {
+            continue;
+        }
+        let src_x = crop_left.min(available - 1);
+        let exact = copy_w.min(available - src_x);
+
+        let (copied, pad) = cb_dst[..copy_w].split_at_mut(exact);
+        copied.copy_from_slice(&planes.cb[src_base + src_x..src_base + src_x + exact]);
+        if !pad.is_empty() {
+            pad.fill(planes.cb[src_base + src_x + exact - 1]);
         }
 
-        if !ctx.has_chroma || planes.cb.is_empty() || planes.cr.is_empty() {
-            continue;
-        }
-        let plane_cw = planes.width.div_ceil(ctx.sub_w);
-        let plane_ch = planes.height.div_ceil(ctx.sub_h);
-        if plane_cw == 0 || plane_ch == 0 {
-            continue;
-        }
-        let dst_x = col * ctx.tile_cw;
-        let copy_w = ctx.tile_cw.min(ctx.cw.saturating_sub(dst_x));
-        let copy_h = ctx
-            .tile_ch
-            .min(ctx.ch.saturating_sub(band_row * ctx.tile_ch));
-        if copy_w == 0 || copy_h == 0 {
-            continue;
-        }
-        let crop_left = (ctx.tile_crop_left / ctx.sub_w).min(plane_cw - 1);
-        let crop_top = (ctx.tile_crop_top / ctx.sub_h).min(plane_ch - 1);
-        for y in 0..copy_h {
-            let dst_start = y * ctx.cw + dst_x;
-            let src_y = (crop_top + y).min(plane_ch - 1);
-            let src_base = src_y * plane_cw;
-            if src_base >= planes.cb.len() || src_base >= planes.cr.len() {
-                continue;
-            }
-            let available = (planes.cb.len() - src_base)
-                .min(plane_cw)
-                .min((planes.cr.len() - src_base).min(plane_cw));
-            if available == 0 {
-                continue;
-            }
-            let src_x = crop_left.min(available - 1);
-            let exact = copy_w.min(available - src_x);
-
-            let cb_dst = &mut cb_band[dst_start..dst_start + copy_w];
-            let (copied, pad) = cb_dst.split_at_mut(exact);
-            copied.copy_from_slice(&planes.cb[src_base + src_x..src_base + src_x + exact]);
-            if !pad.is_empty() {
-                pad.fill(planes.cb[src_base + src_x + exact - 1]);
-            }
-
-            let cr_dst = &mut cr_band[dst_start..dst_start + copy_w];
-            let (copied, pad) = cr_dst.split_at_mut(exact);
-            copied.copy_from_slice(&planes.cr[src_base + src_x..src_base + src_x + exact]);
-            if !pad.is_empty() {
-                pad.fill(planes.cr[src_base + src_x + exact - 1]);
-            }
+        let (copied, pad) = cr_dst[..copy_w].split_at_mut(exact);
+        copied.copy_from_slice(&planes.cr[src_base + src_x..src_base + src_x + exact]);
+        if !pad.is_empty() {
+            pad.fill(planes.cr[src_base + src_x + exact - 1]);
         }
     }
     Ok(())
@@ -1070,68 +1136,29 @@ fn fill_native_grid_yuv<T: NativeGridSample>(
         .cw
         .checked_mul(ctx.ch)
         .ok_or_else(|| DecodeError::Bitstream("grid chroma dimensions overflow usize".into()))?;
-    let y_stride = ctx.tile_h.saturating_mul(ctx.out_w);
-    let c_stride = ctx.tile_ch.saturating_mul(ctx.cw);
-    let pool = decoder.pool();
-
-    let (y, cb, cr) = if pool.threads() > 1 && rows > 1 {
-        let y = threadpool::DisjointMut::new(try_vec![T::default(); y_total, "grid luma plane"]);
-        let cb = threadpool::DisjointMut::new(try_vec![T::default(); c_total, "grid Cb plane"]);
-        let cr = threadpool::DisjointMut::new(try_vec![T::default(); c_total, "grid Cr plane"]);
-        let error = std::sync::Mutex::new(None);
-        threadpool::parallel_for(pool, rows, |row| {
-            if error.lock().unwrap().is_some() {
-                return;
-            }
-            let y_lo = row * y_stride;
-            let y_hi = ((row + 1) * y_stride).min(y_total);
-            if y_lo >= y_hi {
-                return;
-            }
-            let mut y_band = y.slice_mut(y_lo..y_hi);
-            let c_lo = row * c_stride;
-            let c_hi = ((row + 1) * c_stride).min(c_total);
-            let result = if c_lo < c_hi {
-                let mut cb_band = cb.slice_mut(c_lo..c_hi);
-                let mut cr_band = cr.slice_mut(c_lo..c_hi);
-                stitch_native_yuv_band(ctx, row, &mut y_band, &mut cb_band, &mut cr_band)
-            } else {
-                stitch_native_yuv_band(ctx, row, &mut y_band, &mut [], &mut [])
-            };
-            if let Err(err) = result {
-                *error.lock().unwrap() = Some(err);
-            }
-        });
-        if let Some(err) = error.into_inner().unwrap() {
-            return Err(err);
-        }
-        (y.into_inner(), cb.into_inner(), cr.into_inner())
-    } else {
-        let mut y = try_vec![T::default(); y_total, "grid luma plane"];
-        let mut cb = try_vec![T::default(); c_total, "grid Cb plane"];
-        let mut cr = try_vec![T::default(); c_total, "grid Cr plane"];
-        for row in 0..rows {
-            let y_lo = row * y_stride;
-            let y_hi = ((row + 1) * y_stride).min(y_total);
-            if y_lo >= y_hi {
-                continue;
-            }
-            let c_lo = row * c_stride;
-            let c_hi = ((row + 1) * c_stride).min(c_total);
-            if c_lo < c_hi {
-                stitch_native_yuv_band(
-                    ctx,
-                    row,
-                    &mut y[y_lo..y_hi],
-                    &mut cb[c_lo..c_hi],
-                    &mut cr[c_lo..c_hi],
-                )?;
-            } else {
-                stitch_native_yuv_band(ctx, row, &mut y[y_lo..y_hi], &mut [], &mut [])?;
-            }
-        }
-        (y, cb, cr)
-    };
+    let mut y = try_vec![T::default(); y_total, "grid luma plane"];
+    let mut cb = try_vec![T::default(); c_total, "grid Cb plane"];
+    let mut cr = try_vec![T::default(); c_total, "grid Cr plane"];
+    {
+        let (cols, tile_w, tile_h) = (ctx.cols, ctx.tile_w, ctx.tile_h);
+        let (tile_cw, tile_ch) = (ctx.tile_cw, ctx.tile_ch);
+        let y_tiles = split_tile_segments(&mut y, ctx.out_w, tile_w, tile_h, cols, rows);
+        let cb_tiles = split_tile_segments(&mut cb, ctx.cw, tile_cw, tile_ch, cols, rows);
+        let cr_tiles = split_tile_segments(&mut cr, ctx.cw, tile_cw, tile_ch, cols, rows);
+        let jobs: Vec<_> = y_tiles
+            .into_iter()
+            .zip(cb_tiles)
+            .zip(cr_tiles)
+            .map(|((y, cb), cr)| (y, cb, cr))
+            .collect();
+        for_each_job(
+            Some(decoder.pool()),
+            jobs,
+            |tile_idx, (mut y, mut cb, mut cr)| {
+                stitch_native_yuv_tile(ctx, tile_idx, &mut y, &mut cb, &mut cr)
+            },
+        )?;
+    }
 
     Ok(PlanarImage {
         y: PlaneBuffer::tight(y, ctx.out_w, ctx.out_h),
@@ -1623,7 +1650,14 @@ fn decode_heic_impl(
         None
     };
 
-    let oriented = apply_orientation(dw as u32, dh as u32, rgb, alpha, heif.primary.orientation)?;
+    let oriented = apply_orientation(
+        dw as u32,
+        dh as u32,
+        rgb,
+        alpha,
+        heif.primary.orientation,
+        Some(decoder.pool()),
+    )?;
 
     Ok(DecodedImage {
         width: oriented.width,
@@ -1651,7 +1685,6 @@ struct GridCtx<'a> {
     color_enc: &'a Cicp,
     cols: usize,
     out_w: usize,
-    out_h: usize,
     tile_w: usize,
     tile_h: usize,
     tile_crop_left: usize,
@@ -1659,121 +1692,89 @@ struct GridCtx<'a> {
     channels: usize,
 }
 
-/// Decode every tile in grid-row `band_row` and stitch it into `band`, the
-/// contiguous output slice for rows `[band_row*tile_h, ..)`. The band's local
-/// row 0 is global row `band_row*tile_h`, so the vertical destination within the
-/// band is simply `y`. `pick` pulls the matching-depth samples out of the
-/// per-tile RGB/luma buffer. `T` is `u8` (8-bit) or `u16` (10/12-bit).
-fn stitch_grid_band<T: Copy>(
+/// Decode grid tile `tile_idx`, convert it to RGB/luma and copy it into its
+/// output scanline segments (see [`split_tile_segments`]). `pick` pulls the
+/// matching-depth samples out of the per-tile buffer. `T` is `u8` (8-bit) or
+/// `u16` (10/12-bit).
+fn stitch_grid_tile<T: Copy>(
     ctx: &GridCtx<'_>,
-    band_row: usize,
-    band: &mut [T],
+    tile_idx: usize,
+    out_rows: &mut [&mut [T]],
     pick: &(dyn Fn(&ImageBuffer) -> Option<&[T]> + Sync),
 ) -> Result<(), DecodeError> {
-    let dst_y_base = band_row * ctx.tile_h;
-    for col in 0..ctx.cols {
-        let tile_idx = band_row * ctx.cols + col;
-        let tile = match ctx.tiles.get(tile_idx) {
-            Some(tile) => tile,
-            None => break,
-        };
-        let start = tile.data_offset as usize;
-        let Some(end) = start.checked_add(tile.data_length as usize) else {
-            continue;
-        };
-        if end > ctx.file.len() {
-            continue;
-        }
-        let hvcc = if !tile.hvcc.is_empty() {
-            &tile.hvcc
-        } else {
-            ctx.fallback_hvcc
-        };
-        if hvcc.is_empty() {
-            continue;
-        }
-        let Some((yuv, _)) = optional_auxiliary(decode_hevc_item(
-            &ctx.file[start..end],
-            hvcc,
-            ctx.exec,
-            None,
-        ))?
-        else {
-            continue;
-        };
+    // Nothing of this tile is visible: skip decoding it.
+    if out_rows.is_empty() {
+        return Ok(());
+    }
+    let Some(tile) = ctx.tiles.get(tile_idx) else {
+        return Ok(());
+    };
+    let start = tile.data_offset as usize;
+    let Some(end) = start.checked_add(tile.data_length as usize) else {
+        return Ok(());
+    };
+    if end > ctx.file.len() {
+        return Ok(());
+    }
+    let hvcc = if !tile.hvcc.is_empty() {
+        &tile.hvcc
+    } else {
+        ctx.fallback_hvcc
+    };
+    if hvcc.is_empty() {
+        return Ok(());
+    }
+    let Some((yuv, _)) = optional_auxiliary(decode_hevc_item(
+        &ctx.file[start..end],
+        hvcc,
+        ctx.exec,
+        None,
+    ))?
+    else {
+        return Ok(());
+    };
 
-        let dst_x = col * ctx.tile_w;
-        let copy_w = ctx.tile_w.min(ctx.out_w.saturating_sub(dst_x));
-        let copy_h = ctx.tile_h.min(ctx.out_h.saturating_sub(dst_y_base));
-        if copy_w == 0 || copy_h == 0 {
-            continue;
-        }
-
-        let tile_buf = yuv::yuv_to_rgb_window_with_color_pool(
-            &yuv,
-            ctx.tile_w,
-            ctx.tile_h,
-            ctx.tile_crop_left,
-            ctx.tile_crop_top,
-            ctx.color_enc,
-            None,
-        )?;
-        let src = match pick(&tile_buf) {
-            Some(samples) => samples,
-            None => continue,
-        };
-        let channels = ctx.channels;
-        for y in 0..copy_h {
-            let src_start = y * ctx.tile_w * channels;
-            let dst_start = (y * ctx.out_w + dst_x) * channels;
-            band[dst_start..dst_start + copy_w * channels]
-                .copy_from_slice(&src[src_start..src_start + copy_w * channels]);
-        }
+    let tile_buf = yuv::yuv_to_rgb_window_with_color_pool(
+        &yuv,
+        ctx.tile_w,
+        ctx.tile_h,
+        ctx.tile_crop_left,
+        ctx.tile_crop_top,
+        ctx.color_enc,
+        None,
+    )?;
+    let Some(src) = pick(&tile_buf) else {
+        return Ok(());
+    };
+    let src_stride = ctx.tile_w * ctx.channels;
+    for (y, dst) in out_rows.iter_mut().enumerate() {
+        let src_start = y * src_stride;
+        dst.copy_from_slice(&src[src_start..src_start + dst.len()]);
     }
     Ok(())
 }
 
-/// Allocate the output plane and fill each of the `rows` horizontal bands.
-fn fill_grid_bands<T: Copy + Default + Send>(
+/// Allocate the output plane and decode every grid tile into it, one pool job
+/// per tile.
+fn fill_grid_tiles<T: Copy + Default + Send>(
     decoder: &Decoder,
     total: usize,
     rows: usize,
-    band_stride: usize,
     ctx: &GridCtx<'_>,
     pick: &(dyn Fn(&ImageBuffer) -> Option<&[T]> + Sync),
 ) -> Result<Vec<T>, DecodeError> {
-    let pool = decoder.pool();
-    if pool.threads() > 1 && rows > 1 {
-        let output = threadpool::DisjointMut::new(try_vec![T::default(); total, "grid RGB output"]);
-        let error = std::sync::Mutex::new(None);
-        threadpool::parallel_for(pool, rows, |row| {
-            if error.lock().unwrap().is_some() {
-                return;
-            }
-            let lo = row * band_stride;
-            let hi = ((row + 1) * band_stride).min(total);
-            if lo >= hi {
-                return;
-            }
-            let mut band = output.slice_mut(lo..hi);
-            if let Err(err) = stitch_grid_band(ctx, row, &mut band, pick) {
-                *error.lock().unwrap() = Some(err);
-            }
-        });
-        if let Some(err) = error.into_inner().unwrap() {
-            return Err(err);
-        }
-        return Ok(output.into_inner());
-    }
-
     let mut output = try_vec![T::default(); total, "grid RGB output"];
-    for row in 0..rows {
-        let lo = row * band_stride;
-        let hi = ((row + 1) * band_stride).min(total);
-        if lo < hi {
-            stitch_grid_band(ctx, row, &mut output[lo..hi], pick)?;
-        }
-    }
+    let tiles = split_tile_segments(
+        &mut output,
+        ctx.out_w * ctx.channels,
+        ctx.tile_w * ctx.channels,
+        ctx.tile_h,
+        ctx.cols,
+        rows,
+    );
+    for_each_job(Some(decoder.pool()), tiles, |tile_idx, mut out_rows| {
+        stitch_grid_tile(ctx, tile_idx, &mut out_rows, pick)
+    })?;
     Ok(output)
 }
 
@@ -1922,7 +1923,6 @@ fn decode_grid(
         color_enc: &color_enc,
         cols,
         out_w,
-        out_h,
         tile_w,
         tile_h,
         tile_crop_left: tile_crop.left,
@@ -1930,18 +1930,15 @@ fn decode_grid(
         channels,
     };
 
-    // Rows are split into `rows` horizontal bands; band `r` owns the contiguous
-    // output range `[r*band_stride, (r+1)*band_stride)`. Bands are disjoint, so
-    // they can be filled concurrently. The `pick` closure selects the source
-    // samples of the matching depth from each per-tile RGB/luma buffer.
-    let band_stride = tile_h * out_w * channels;
+    // Every tile owns a disjoint set of output scanline segments, so tiles are
+    // filled concurrently. The `pick` closure selects the source samples of
+    // the matching depth from each per-tile RGB/luma buffer.
 
     let out_buf = if bit_depth == BitDepth::Eight {
-        let v = fill_grid_bands::<u8>(
+        let v = fill_grid_tiles::<u8>(
             decoder,
             out_w * out_h * channels,
             rows,
-            band_stride,
             &ctx,
             &|b| match b {
                 ImageBuffer::Rgb8(s) | ImageBuffer::Luma8(s) => Some(s.as_slice()),
@@ -1954,11 +1951,10 @@ fn decode_grid(
             ImageBuffer::Rgb8(v)
         }
     } else {
-        let v = fill_grid_bands::<u16>(
+        let v = fill_grid_tiles::<u16>(
             decoder,
             out_w * out_h * channels,
             rows,
-            band_stride,
             &ctx,
             &|b| match b {
                 ImageBuffer::Rgb16(s) | ImageBuffer::Luma16(s) => Some(s.as_slice()),
@@ -1982,7 +1978,14 @@ fn decode_grid(
     } else {
         None
     };
-    let oriented = apply_orientation(out_w as u32, out_h as u32, out_buf, alpha, grid.orientation)?;
+    let oriented = apply_orientation(
+        out_w as u32,
+        out_h as u32,
+        out_buf,
+        alpha,
+        grid.orientation,
+        Some(decoder.pool()),
+    )?;
 
     Ok(DecodedImage {
         width: oriented.width,
@@ -2077,6 +2080,7 @@ fn apply_orientation(
     pixels: ImageBuffer,
     alpha: Option<SampleBuf>,
     orientation: Orientation,
+    pool: Option<&threadpool::ThreadPool>,
 ) -> Result<OrientedImage, DecodeError> {
     let (oriented_width, oriented_height) = oriented_dimensions(width, height, orientation);
     let pixels = match pixels {
@@ -2085,28 +2089,32 @@ fn apply_orientation(
             height as usize,
             samples,
             orientation,
+            pool,
         )?),
         ImageBuffer::Luma16(samples) => ImageBuffer::Luma16(rotate_luma(
             width as usize,
             height as usize,
             samples,
             orientation,
+            pool,
         )?),
         ImageBuffer::Rgb8(samples) => ImageBuffer::Rgb8(rotate_buf(
             width as usize,
             height as usize,
             samples,
             orientation,
+            pool,
         )?),
         ImageBuffer::Rgb16(samples) => ImageBuffer::Rgb16(rotate_buf(
             width as usize,
             height as usize,
             samples,
             orientation,
+            pool,
         )?),
     };
     let alpha = alpha
-        .map(|samples| rotate_sample_buf(samples, width, height, orientation))
+        .map(|samples| rotate_sample_buf(samples, width, height, orientation, pool))
         .transpose()?;
     Ok(OrientedImage {
         width: oriented_width,
@@ -2116,149 +2124,110 @@ fn apply_orientation(
     })
 }
 
-/// Single-channel rotation for luma-only buffers. Normal and 180° orientation
-/// reuse the original allocation; orientations requiring a new layout allocate
-/// through `try_vec!`.
-fn rotate_luma<T: Copy + Default>(
+/// Single-channel rotation for luma-only buffers.
+fn rotate_luma<T: Copy + Default + Send + Sync>(
     w: usize,
     h: usize,
-    mut pixels: Vec<T>,
+    pixels: Vec<T>,
     orientation: Orientation,
+    pool: Option<&threadpool::ThreadPool>,
 ) -> Result<Vec<T>, DecodeError> {
-    match orientation {
-        Orientation::Normal => Ok(pixels),
-        Orientation::Rotate180 => {
-            pixels.reverse();
-            Ok(pixels)
-        }
-        Orientation::FlipH => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented luma image"];
-            for (src_row, dst_row) in pixels.chunks_exact(w).zip(out.chunks_exact_mut(w)) {
-                for (dst, &src) in dst_row.iter_mut().rev().zip(src_row) {
-                    *dst = src;
-                }
-            }
-            Ok(out)
-        }
-        Orientation::FlipV => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented luma image"];
-            for (src_row, dst_row) in pixels.chunks_exact(w).zip(out.chunks_exact_mut(w).rev()) {
-                dst_row.copy_from_slice(src_row);
-            }
-            Ok(out)
-        }
-        Orientation::Rotate90 => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented luma image"];
-            for row in 0..h {
-                for col in 0..w {
-                    out[col * h + (h - 1 - row)] = pixels[row * w + col];
-                }
-            }
-            Ok(out)
-        }
-        Orientation::Rotate270 => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented luma image"];
-            for row in 0..h {
-                for col in 0..w {
-                    out[(w - 1 - col) * h + row] = pixels[row * w + col];
-                }
-            }
-            Ok(out)
-        }
-        _ => Ok(pixels),
-    }
+    rotate_pixels::<T, 1>(w, h, pixels, orientation, pool)
 }
 
-/// Generic three-channel pixel-buffer rotation.
-fn rotate_buf<T: Copy + Default>(
+/// Three-channel interleaved rotation.
+fn rotate_buf<T: Copy + Default + Send + Sync>(
+    w: usize,
+    h: usize,
+    pixels: Vec<T>,
+    orientation: Orientation,
+    pool: Option<&threadpool::ThreadPool>,
+) -> Result<Vec<T>, DecodeError> {
+    rotate_pixels::<T, 3>(w, h, pixels, orientation, pool)
+}
+
+/// Rotate or mirror a `w`×`h` image of `C` interleaved samples per pixel.
+/// Normal and 180° reuse the allocation; the other orientations allocate
+/// through `try_vec!`. The 90°/270° transposes, the only expensive cases, run
+/// in bands of output rows on `pool`, each band walked in small square blocks
+/// so the strided source reads stay in cache.
+fn rotate_pixels<T: Copy + Default + Send + Sync, const C: usize>(
     w: usize,
     h: usize,
     mut pixels: Vec<T>,
     orientation: Orientation,
+    pool: Option<&threadpool::ThreadPool>,
 ) -> Result<Vec<T>, DecodeError> {
+    if w == 0 || h == 0 {
+        return Ok(pixels);
+    }
     match orientation {
-        Orientation::Normal => Ok(pixels),
         Orientation::Rotate180 => {
-            let count = pixels.len() / 3;
-            for left in 0..count / 2 {
-                let right = count - 1 - left;
-                for channel in 0..3 {
-                    pixels.swap(left * 3 + channel, right * 3 + channel);
-                }
-            }
+            pixels.as_chunks_mut::<C>().0.reverse();
             Ok(pixels)
         }
         Orientation::FlipH => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented RGB image"];
-            for (src_row, dst_row) in pixels.chunks_exact(w * 3).zip(out.chunks_exact_mut(w * 3)) {
+            let mut out = try_vec![T::default(); pixels.len(), "oriented image"];
+            for (src_row, dst_row) in pixels.chunks_exact(w * C).zip(out.chunks_exact_mut(w * C)) {
                 for (src, dst) in src_row
-                    .as_chunks::<3>()
+                    .as_chunks::<C>()
                     .0
                     .iter()
                     .rev()
-                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                    .zip(dst_row.as_chunks_mut::<C>().0.iter_mut())
                 {
-                    dst.copy_from_slice(src);
+                    *dst = *src;
                 }
             }
             Ok(out)
         }
         Orientation::FlipV => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented RGB image"];
+            let mut out = try_vec![T::default(); pixels.len(), "oriented image"];
             for (src_row, dst_row) in pixels
-                .chunks_exact(w * 3)
+                .chunks_exact(w * C)
                 .rev()
-                .zip(out.chunks_exact_mut(w * 3))
+                .zip(out.chunks_exact_mut(w * C))
             {
                 dst_row.copy_from_slice(src_row);
             }
             Ok(out)
         }
-        Orientation::Rotate90 => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented RGB image"];
+        Orientation::Rotate90 | Orientation::Rotate270 => {
+            /// Output rows per pool job.
+            const BAND: usize = 64;
+            /// Side of the square block walked inside a band.
             const BLOCK: usize = 32;
-            let mut row_base = 0;
-            while row_base < h {
-                let row_end = (row_base + BLOCK).min(h);
-                let mut col_base = 0;
-                while col_base < w {
-                    let col_end = (col_base + BLOCK).min(w);
-                    for row in row_base..row_end {
-                        let src_row = row * w * 3;
-                        let dst_col = h - 1 - row;
-                        for col in col_base..col_end {
-                            let src = src_row + col * 3;
-                            let dst = (col * h + dst_col) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
+            let clockwise = orientation == Orientation::Rotate90;
+            let mut out = try_vec![T::default(); pixels.len(), "oriented image"];
+            let src = &pixels.as_chunks::<C>().0[..w * h];
+            // The output is `h` wide and `w` tall.
+            let bands: Vec<&mut [[T; C]]> = out.as_chunks_mut::<C>().0[..w * h]
+                .chunks_mut(BAND * h)
+                .collect();
+            for_each_job(pool, bands, |band_idx, band| {
+                let oy0 = band_idx * BAND;
+                let band_rows = band.len() / h;
+                for ox0 in (0..h).step_by(BLOCK) {
+                    let ox1 = (ox0 + BLOCK).min(h);
+                    for (r, dst_row) in band.chunks_exact_mut(h).enumerate().take(band_rows) {
+                        let oy = oy0 + r;
+                        let dst = &mut dst_row[ox0..ox1];
+                        if clockwise {
+                            // 90° clockwise: out[oy][ox] = in[h - 1 - ox][oy].
+                            for (i, d) in dst.iter_mut().enumerate() {
+                                *d = src[(h - 1 - (ox0 + i)) * w + oy];
+                            }
+                        } else {
+                            // 90° anti-clockwise: out[oy][ox] = in[ox][w - 1 - oy].
+                            let sx = w - 1 - oy;
+                            for (i, d) in dst.iter_mut().enumerate() {
+                                *d = src[(ox0 + i) * w + sx];
+                            }
                         }
                     }
-                    col_base = col_end;
                 }
-                row_base = row_end;
-            }
-            Ok(out)
-        }
-        Orientation::Rotate270 => {
-            let mut out = try_vec![T::default(); pixels.len(), "oriented RGB image"];
-            const BLOCK: usize = 32;
-            let mut row_base = 0;
-            while row_base < h {
-                let row_end = (row_base + BLOCK).min(h);
-                let mut col_base = 0;
-                while col_base < w {
-                    let col_end = (col_base + BLOCK).min(w);
-                    for row in row_base..row_end {
-                        let src_row = row * w * 3;
-                        for col in col_base..col_end {
-                            let src = src_row + col * 3;
-                            let dst = ((w - 1 - col) * h + row) * 3;
-                            out[dst..dst + 3].copy_from_slice(&pixels[src..src + 3]);
-                        }
-                    }
-                    col_base = col_end;
-                }
-                row_base = row_end;
-            }
+                Ok(())
+            })?;
             Ok(out)
         }
         _ => Ok(pixels),
@@ -2268,6 +2237,59 @@ fn rotate_buf<T: Copy + Default>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Naive per-pixel reference for the orientations `rotate_pixels` moves.
+    fn rotate_reference<const C: usize>(
+        w: usize,
+        h: usize,
+        src: &[u16],
+        orientation: Orientation,
+    ) -> Vec<u16> {
+        let mut out = vec![0u16; src.len()];
+        for row in 0..h {
+            for col in 0..w {
+                let dst = match orientation {
+                    Orientation::FlipH => row * w + (w - 1 - col),
+                    Orientation::Rotate180 => (h - 1 - row) * w + (w - 1 - col),
+                    Orientation::FlipV => (h - 1 - row) * w + col,
+                    Orientation::Rotate90 => col * h + (h - 1 - row),
+                    Orientation::Rotate270 => (w - 1 - col) * h + row,
+                    _ => row * w + col,
+                };
+                let s = (row * w + col) * C;
+                out[dst * C..dst * C + C].copy_from_slice(&src[s..s + C]);
+            }
+        }
+        out
+    }
+
+    fn check_rotation<const C: usize>(pool: Option<&threadpool::ThreadPool>) {
+        let orientations = [
+            Orientation::Normal,
+            Orientation::FlipH,
+            Orientation::Rotate180,
+            Orientation::FlipV,
+            Orientation::Rotate90,
+            Orientation::Rotate270,
+        ];
+        for (w, h) in [(1, 1), (1, 7), (7, 1), (33, 65), (130, 71)] {
+            let src: Vec<u16> = (0..w * h * C).map(|i| i as u16).collect();
+            for orientation in orientations {
+                let expected = rotate_reference::<C>(w, h, &src, orientation);
+                let got = rotate_pixels::<u16, C>(w, h, src.clone(), orientation, pool).unwrap();
+                assert_eq!(got, expected, "{w}x{h} C={C} {orientation:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn rotate_pixels_matches_reference() {
+        let pool = threadpool::ThreadPool::new(4);
+        check_rotation::<1>(None);
+        check_rotation::<3>(None);
+        check_rotation::<1>(Some(&pool));
+        check_rotation::<3>(Some(&pool));
+    }
 
     #[test]
     fn vui_describes_the_planes_when_colr_is_icc_only() {
