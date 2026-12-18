@@ -292,7 +292,7 @@ pub(crate) struct FullDecoder<'cab> {
     deq_scratch16: Box<[i16; 1024]>,
     res_scratch16: Box<[i16; 1024]>,
     /// Parsed residual levels scratch (max 32×32), reused across TUs.
-    coeff_scratch: Box<[i32; 1024]>,
+    coeff_scratch: crate::cabac::CoeffScratch,
     /// Persistent deblocking schedules and PCM/TQB snapshots. Capacity is
     /// reserved with the decoder worker so filtering never enters the allocator.
     deblock_scratch: crate::deblock::DeblockScratch,
@@ -591,7 +591,7 @@ impl FullDecoder<'static> {
             cross_comp_luma: box_array(0),
             deq_scratch16: box_array(0),
             res_scratch16: box_array(0),
-            coeff_scratch: box_array(0),
+            coeff_scratch: crate::cabac::CoeffScratch::new(box_array(0)),
             deblock_scratch: crate::deblock::DeblockScratch::new(
                 w * h,
                 cw * ch,
@@ -605,9 +605,13 @@ impl FullDecoder<'static> {
             may_have_inter: hdr.slice_type != crate::inter::SLICE_I,
             cabac_init: hdr.cabac_init,
             pred_weights: hdr.pred_weights.clone(),
-            motion: crate::plane::Plane::owned(
-                try_vec![MotionInfo::intra(); grid_w * grid_h, "motion map"],
-            ),
+            // An all-intra picture never reads or writes its motion field, so
+            // the map is only built once a P/B slice shows up (`ensure_motion`).
+            motion: crate::plane::Plane::owned(if hdr.slice_type != crate::inter::SLICE_I {
+                try_vec![MotionInfo::intra(); grid_w * grid_h, "motion map"]
+            } else {
+                Vec::new()
+            }),
             ref_list0: Vec::new(),
             ref_list1: Vec::new(),
             cur_poc: 0,
@@ -747,7 +751,10 @@ impl<'cab> FullDecoder<'cab> {
             // slice-owned state. Dependent segments intentionally retain these
             // values from their parent independent segment.
             self.slice_type = hdr.slice_type;
-            self.may_have_inter |= hdr.slice_type != crate::inter::SLICE_I;
+            if hdr.slice_type != crate::inter::SLICE_I {
+                self.may_have_inter = true;
+                self.ensure_motion()?;
+            }
             self.cabac_init = hdr.cabac_init;
             self.pred_weights = hdr.pred_weights.clone();
             self.mvd_l1_zero = hdr.mvd_l1_zero;
@@ -848,11 +855,7 @@ impl<'cab> FullDecoder<'cab> {
             // resets at the segment's first quantization group (handled by the
             // QG logic), so continue with the retained context.
         }
-        let starts = if sub_starts.is_empty() {
-            None
-        } else {
-            Some((cabac, sub_starts))
-        };
+        let starts = (!sub_starts.is_empty()).then_some(sub_starts);
         self.decode_slice_ctx(hdr.slice_segment_address, starts)
     }
 
@@ -1155,20 +1158,20 @@ impl<'cab> FullDecoder<'cab> {
         Ok(())
     }
 
-    /// As [`decode_slice`], but with the slice segment's CABAC payload and
-    /// entry-point sub-stream lengths available so the tiled path can seek to
-    /// each tile's sub-stream. `cabac_and_entries` is `(cabac_bytes,
-    /// entry_point_lengths)` where the lengths are `entry_point_offset_minus1+1`
-    /// (byte lengths of sub-streams `0..n-1`; the last is implied).
+    /// As [`decode_slice`], but with the entry points of the slice segment
+    /// available so the decoder can seek to each tile's or CTB row's
+    /// sub-stream. `sub_starts[i]` is the byte offset of sub-stream `i` within
+    /// the CABAC payload the engine currently holds (the one given to
+    /// [`FullDecoder::new`] or [`FullDecoder::decode_segment`]).
     pub(crate) fn decode_slice_ctx(
         &mut self,
         start_ctb: usize,
-        cabac_and_starts: Option<(&[u8], &[usize])>,
+        sub_starts: Option<&[usize]>,
     ) -> Result<(), DecodeError> {
         if self.tiles.is_some() {
-            return self.decode_slice_tiled(start_ctb, cabac_and_starts);
+            return self.decode_slice_tiled(start_ctb, sub_starts);
         }
-        self.decode_slice_raster(start_ctb, cabac_and_starts)
+        self.decode_slice_raster(start_ctb, sub_starts)
     }
 
     /// Tile-scan CTB decode. Advances through tile-scan addresses `ts`, mapping
@@ -1178,7 +1181,7 @@ impl<'cab> FullDecoder<'cab> {
     fn decode_slice_tiled(
         &mut self,
         start_ctb: usize,
-        cabac_and_starts: Option<(&[u8], &[usize])>,
+        sub_starts: Option<&[usize]>,
     ) -> Result<(), DecodeError> {
         let grid = self.tiles.clone().unwrap();
         let total = self.ctb_cols * self.ctb_rows;
@@ -1192,7 +1195,7 @@ impl<'cab> FullDecoder<'cab> {
         // (§7.3.8.1), both laid out in tile-scan order. Precomputed by the caller
         // through the NAL→RBSP map so emulation-prevention bytes are handled.
         let empty: &[usize] = &[];
-        let sub_starts: &[usize] = cabac_and_starts.map(|(_, s)| s).unwrap_or(empty);
+        let sub_starts: &[usize] = sub_starts.unwrap_or(empty);
 
         // Counter of how many sub-streams we've entered so far (indexes
         // `sub_starts`). The slice segment begins in sub-stream 0.
@@ -1203,10 +1206,8 @@ impl<'cab> FullDecoder<'cab> {
         // available.
         let seek = |dec: &mut Self, substream: usize| {
             let mut seeked = false;
-            if let Some((cabac, _)) = cabac_and_starts
-                && let Some(&off) = sub_starts.get(substream)
-                && off <= cabac.len()
-                && dec.cab.reset_with(&cabac[off..]).is_ok()
+            if let Some(&off) = sub_starts.get(substream)
+                && dec.cab.seek(off).is_ok()
             {
                 seeked = true;
             }
@@ -1339,7 +1340,7 @@ impl<'cab> FullDecoder<'cab> {
     fn decode_slice_raster(
         &mut self,
         start_ctb: usize,
-        cabac_and_starts: Option<(&[u8], &[usize])>,
+        sub_starts: Option<&[usize]>,
     ) -> Result<(), DecodeError> {
         let ctb = 1usize << self.log2_ctb;
         let wpp = self.pps.entropy_coding_sync_enabled;
@@ -1358,17 +1359,15 @@ impl<'cab> FullDecoder<'cab> {
         // desynced end_of_sub_stream, which the previous byte-alignment approach
         // could not recover from once a single CTB parsed the wrong bin count.
         let empty: &[usize] = &[];
-        let sub_starts: &[usize] = cabac_and_starts.map(|(_, s)| s).unwrap_or(empty);
+        let sub_starts: &[usize] = sub_starts.unwrap_or(empty);
         let have_entries = wpp && !sub_starts.is_empty();
 
         // Seek the arithmetic engine to the start of sub-stream `substream`.
         // Returns whether the reposition succeeded.
         let seek = |dec: &mut Self, substream: usize| -> bool {
-            cabac_and_starts.is_some_and(|(cabac, _)| {
-                sub_starts.get(substream).is_some_and(|&off| {
-                    off <= cabac.len() && dec.cab.reset_with(&cabac[off..]).is_ok()
-                })
-            })
+            sub_starts
+                .get(substream)
+                .is_some_and(|&off| dec.cab.seek(off).is_ok())
         };
 
         // Sub-stream 0 is where the slice segment's CABAC payload starts (already
@@ -3115,7 +3114,7 @@ impl<'cab> FullDecoder<'cab> {
                 ts_ctx,
                 self.cu_tqb,
                 &rext,
-                &mut self.coeff_scratch[..],
+                &mut self.coeff_scratch,
             );
             self.cur_tu_rdpcm = rdpcm;
             self.reconstruct_luma(
@@ -3300,7 +3299,7 @@ impl<'cab> FullDecoder<'cab> {
             ts_ctx,
             self.cu_tqb,
             &rext,
-            &mut self.coeff_scratch[..],
+            &mut self.coeff_scratch,
         );
 
         self.cur_tu_rdpcm = rdpcm;
@@ -4092,6 +4091,17 @@ fn plane_tail_mut(plane: &mut [u16], stride: usize, x0: usize, y0: usize) -> Opt
     plane.get_mut(off..)
 }
 
+/// Copy the `W`-wide rows of `pred` to the start of every `stride`-long row
+/// of `dst`, for as many rows as both hold.
+#[inline(always)]
+fn copy_pred_rows<const W: usize>(dst: &mut [u16], stride: usize, pred: &[u16]) {
+    for (dst, src) in dst.chunks_mut(stride).zip(pred.as_chunks::<W>().0) {
+        if let Some(dst) = dst.first_chunk_mut::<W>() {
+            *dst = *src;
+        }
+    }
+}
+
 fn copy_pred_block_clipped(
     dst: &mut [u16],
     stride: usize,
@@ -4111,6 +4121,18 @@ fn copy_pred_block_clipped(
     }
     let valid_w = valid_w.min(n).min(stride);
     let valid_h = valid_h.min(n);
+    // A block fully inside the plane is copied in fixed-width rows, which
+    // compile to plain loads and stores instead of a `memcpy` call per row.
+    if valid_w == n && valid_h == n && dst.len() >= (n - 1) * stride + n {
+        let pred = &pred[..n2];
+        match n {
+            4 => return copy_pred_rows::<4>(dst, stride, pred),
+            8 => return copy_pred_rows::<8>(dst, stride, pred),
+            16 => return copy_pred_rows::<16>(dst, stride, pred),
+            32 => return copy_pred_rows::<32>(dst, stride, pred),
+            _ => {}
+        }
+    }
     for y in 0..valid_h {
         let dst_off = y.saturating_mul(stride);
         if dst_off >= dst.len() {
@@ -4334,10 +4356,7 @@ impl<'cab> FullDecoder<'cab> {
         if !self.pps._constrained_intra_pred {
             return true;
         }
-        self.grid_idx(x, y)
-            .and_then(|g| self.motion.get(g))
-            .map(|m| m.is_intra)
-            .unwrap_or(false)
+        self.grid_idx(x, y).is_some_and(|g| self.cell_is_intra(g))
     }
 
     #[inline]
@@ -4421,7 +4440,10 @@ impl<'cab> FullDecoder<'cab> {
                 })
                 && (self.cur_slice_idx <= 1
                     || self.slice_idx.get(cell) == Some(&self.cur_slice_idx))
+                // As `cell_is_intra`, spelled out because `self.scratch` is
+                // mutably borrowed here.
                 && (!self.pps._constrained_intra_pred
+                    || !self.may_have_inter
                     || self.motion.get(cell).is_some_and(|motion| motion.is_intra))
         };
         gather_intra_refs(
@@ -4785,7 +4807,7 @@ impl<'cab> FullDecoder<'cab> {
                     ts_ctx,
                     self.cu_tqb,
                     &rext,
-                    &mut self.coeff_scratch[..],
+                    &mut self.coeff_scratch,
                 );
                 self.cur_tu_rdpcm = rdpcm;
                 self.reconstruct_chroma(
@@ -4848,7 +4870,7 @@ impl<'cab> FullDecoder<'cab> {
                     ts_ctx,
                     self.cu_tqb,
                     &rext,
-                    &mut self.coeff_scratch[..],
+                    &mut self.coeff_scratch,
                 );
                 self.cur_tu_rdpcm = rdpcm;
                 self.reconstruct_chroma(
@@ -5367,7 +5389,7 @@ impl RowFactory {
             cross_comp_luma: box_array(0),
             deq_scratch16: box_array(0),
             res_scratch16: box_array(0),
-            coeff_scratch: box_array(0),
+            coeff_scratch: crate::cabac::CoeffScratch::new(box_array(0)),
             deblock_scratch: crate::deblock::DeblockScratch::default(),
             strong_smoothing: self.strong_smoothing,
             slice_type: self.slice_type,
@@ -7183,8 +7205,30 @@ impl<'cab> FullDecoder<'cab> {
 
     /// Extract the coded picture's motion field and grid dimensions for storage
     /// in the DPB (temporal MV prediction of later pictures).
-    pub(crate) fn take_motion(&mut self) -> (Vec<MotionInfo>, usize, usize) {
-        (self.motion.take_vec(), self.grid_w, self.grid_h)
+    pub(crate) fn take_motion(&mut self) -> Result<(Vec<MotionInfo>, usize, usize), DecodeError> {
+        self.ensure_motion()?;
+        Ok((self.motion.take_vec(), self.grid_w, self.grid_h))
+    }
+
+    /// Build the motion field, every block intra, unless it already exists.
+    /// It is left unallocated while the picture has only I slices.
+    fn ensure_motion(&mut self) -> Result<(), DecodeError> {
+        let cells = self.grid_w * self.grid_h;
+        if self.motion.len() != cells {
+            self.motion = crate::plane::Plane::owned(try_vec![
+                MotionInfo::intra();
+                cells,
+                "motion map"
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Whether 4×4 grid cell `cell` is intra-coded. Without P/B slices every
+    /// cell is, and the motion field does not exist.
+    #[inline]
+    fn cell_is_intra(&self, cell: usize) -> bool {
+        !self.may_have_inter || self.motion.get(cell).is_some_and(|motion| motion.is_intra)
     }
 }
 

@@ -30,6 +30,7 @@
 pub(crate) use crate::cabac::contexts::CtxModel;
 
 use std::borrow::Cow;
+use std::hint::select_unpredictable;
 
 #[rustfmt::skip]
 static RANGE_TAB_LPS: [[u8; 4]; 64] = [
@@ -67,13 +68,15 @@ static TRANS_IDX_LPS: [u8; 64] = [
     33,33,34,34,35,35,35,36,36,36,37,37,37,38,38,63,
 ];
 
-// One load supplies rangeLPS and both next packed context states.  The table is
-// indexed by the complete packed context byte (pStateIdx + valMPS) and the
-// current range class.  Keeping this generated from the normative tables makes
-// the hot decision path smaller without duplicating hand-maintained constants.
-// The unused upper state bit is ignored, so every u8 can index the table.
-const fn build_decision_table() -> [[u32; 4]; 256] {
-    let mut table = [[0u32; 4]; 256];
+// One load supplies all four rangeLPS values and both next packed context
+// states. The table is indexed by the complete packed context byte
+// (pStateIdx + valMPS): bits 0..31 hold rangeLPS for the four range classes,
+// one byte each, bits 32..39 the next state after the most probable symbol and
+// bits 40..47 the next state after the least probable one. Keeping this
+// generated from the normative tables avoids hand-maintained constants. The
+// unused upper state bit is ignored, so every u8 can index the table.
+const fn build_decision_table() -> [u64; 256] {
+    let mut table = [0u64; 256];
     let mut packed_state = 0usize;
     while packed_state < table.len() {
         let state = packed_state & 63;
@@ -82,43 +85,49 @@ const fn build_decision_table() -> [[u32; 4]; 256] {
         let lps_mps = if state == 0 { mps ^ 1 } else { mps };
         let next_lps = TRANS_IDX_LPS[state] | (lps_mps << 6);
 
+        let mut entry = ((next_mps as u64) << 32) | ((next_lps as u64) << 40);
         let mut range_class = 0usize;
         while range_class < 4 {
-            table[packed_state][range_class] = RANGE_TAB_LPS[state][range_class] as u32
-                | ((next_mps as u32) << 8)
-                | ((next_lps as u32) << 16);
+            entry |= (RANGE_TAB_LPS[state][range_class] as u64) << (8 * range_class);
             range_class += 1;
         }
+        table[packed_state] = entry;
         packed_state += 1;
     }
     table
 }
 
-static DECISION_TABLE: [[u32; 4]; 256] = build_decision_table();
+static DECISION_TABLE: [u64; 256] = build_decision_table();
 
-const fn build_bypass_reciprocals() -> [u32; 256] {
-    let mut reciprocals = [0u32; 256];
-    let mut i = 0;
-    while i < reciprocals.len() {
-        reciprocals[i] = ((1u64 << 32) / (256 + i) as u64) as u32;
-        i += 1;
-    }
-    reciprocals
-}
+/// Position of `ivlCurrRange` and `ivlOffset` (9 bits each) inside `range` and
+/// `value`: at the very top, so the leading zeros of `range` are the
+/// renormalization shift. The 55 bits below `ivlOffset` hold input read ahead.
+const SHIFT: u32 = 55;
 
-static BYPASS_RECIPROCALS: [u32; 256] = build_bypass_reciprocals();
+/// Bypass bins that one division decodes: with the 9 offset bits they fill 31
+/// bits. At least 24 read-ahead bits are available between two operations.
+const PEEK: u32 = 22;
 
 /// CABAC decoder. Feed it EBSP-unescaped slice payload bytes.
+///
+/// `ivlCurrRange` and `ivlOffset` are kept scaled by `1 << SHIFT` with the
+/// upcoming input bits stored directly below the offset. Renormalization is
+/// then one shift of both registers, input is fetched 32 bits at a time, and a
+/// run of bypass bins is one integer division. Bits past the end of the input
+/// read as ones (bitstream stuffing).
 pub(crate) struct CabacDecoder<'a> {
-    pub(crate) range: u32,
-    pub(crate) offset: u32,
     data: Cow<'a, [u8]>,
-    /// Index of the next byte in `data` not yet loaded into `bitbuf`.
-    pub(crate) byte_pos: usize,
-    /// Bit reservoir, left-aligned: the next bit to consume is bit 63.
-    bitbuf: u64,
-    /// Number of valid (unconsumed) bits currently in `bitbuf`.
-    bitcnt: u32,
+    /// Index of the next byte of `data` to fetch into `value`.
+    next: usize,
+    /// `ivlCurrRange << SHIFT`.
+    range: u64,
+    /// `ivlOffset << SHIFT`, plus the bits read ahead.
+    value: u64,
+    /// 23 minus the number of bits read ahead; a 32-bit word is fetched as
+    /// soon as it reaches zero.
+    bits_needed: i32,
+    /// Bit cursor for raw (PCM) reads; set by [`CabacDecoder::byte_align`].
+    raw_bit_pos: usize,
 }
 
 impl CabacDecoder<'static> {
@@ -139,14 +148,14 @@ impl<'a> CabacDecoder<'a> {
             ));
         }
         let mut dec = CabacDecoder {
-            range: 510,
-            offset: 0,
             data,
-            byte_pos: 0,
-            bitbuf: 0,
-            bitcnt: 0,
+            next: 0,
+            range: 510 << SHIFT,
+            value: 0,
+            bits_needed: 23,
+            raw_bit_pos: 0,
         };
-        dec.offset = dec.read_bits(9);
+        dec.prime();
         Ok(dec)
     }
 
@@ -158,221 +167,265 @@ impl<'a> CabacDecoder<'a> {
                 "CABAC payload too short to initialise".into(),
             ));
         }
-        self.data = Cow::Owned(data.to_vec());
-        self.range = 510;
-        self.offset = 0;
-        self.byte_pos = 0;
-        self.bitbuf = 0;
-        self.bitcnt = 0;
-        self.offset = self.read_bits(9);
+        match &mut self.data {
+            // Reuse the previous payload's allocation.
+            Cow::Owned(buf) => {
+                buf.clear();
+                buf.extend_from_slice(data);
+            }
+            Cow::Borrowed(_) => self.data = Cow::Owned(data.to_vec()),
+        }
+        self.next = 0;
+        self.prime();
         Ok(())
     }
 
-    /// Refill the reservoir with whole bytes until at least 56 bits are buffered
-    /// (or the input is exhausted).
+    /// Restart the engine at byte `offset` of the current payload, e.g. at the
+    /// entry point of the next tile or CTB row. Equivalent to
+    /// `reset_with(&payload[offset..])` without copying the payload.
+    pub(crate) fn seek(&mut self, offset: usize) -> Result<(), crate::error::DecodeError> {
+        if self.data.len().saturating_sub(offset) < 2 {
+            return Err(crate::error::DecodeError::Bitstream(
+                "CABAC payload too short to initialise".into(),
+            ));
+        }
+        self.next = offset;
+        self.prime();
+        Ok(())
+    }
+
+    /// Initialize the arithmetic engine at byte `next` (§9.3.2.5): the first 9
+    /// bits become `ivlOffset`, the following 55 are read ahead.
+    fn prime(&mut self) {
+        self.range = 510 << SHIFT;
+        self.value = self.fetch_u32() << 32;
+        self.value |= self.fetch_u32();
+        self.bits_needed = -32;
+    }
+
+    /// Next 32 input bits, MSB-first, padded with ones past the end of input.
+    #[inline(always)]
+    fn fetch_u32(&mut self) -> u64 {
+        let word = match self
+            .data
+            .get(self.next..)
+            .and_then(|rest| rest.first_chunk::<4>())
+        {
+            Some(bytes) => u32::from_be_bytes(*bytes),
+            None => self.fetch_tail(),
+        };
+        self.next += 4;
+        u64::from(word)
+    }
+
+    /// [`fetch_u32`](Self::fetch_u32) within the last three bytes or past the end.
+    #[cold]
+    #[inline(never)]
+    fn fetch_tail(&self) -> u32 {
+        let mut bytes = [0xffu8; 4];
+        if let Some(rest) = self.data.get(self.next..) {
+            let n = rest.len().min(4);
+            bytes[..n].copy_from_slice(&rest[..n]);
+        }
+        u32::from_be_bytes(bytes)
+    }
+
+    /// Top up the read-ahead once fewer than 24 bits are left. Every operation
+    /// consumes at most 24 bits, so `bits_needed` is below 32 here.
     #[inline(always)]
     fn refill(&mut self) {
-        while self.bitcnt <= 56 && self.byte_pos < self.data.len() {
-            self.bitbuf |= (self.data[self.byte_pos] as u64) << (56 - self.bitcnt);
-            self.bitcnt += 8;
-            self.byte_pos += 1;
+        if self.bits_needed >= 0 {
+            self.value |= self.fetch_u32() << (self.bits_needed & 31);
+            self.bits_needed -= 32;
         }
     }
 
-    /// Read the next input bit (MSB-first). Returns stuffed 1s past end-of-input.
-    #[inline(always)]
-    fn next_bit(&mut self) -> u32 {
-        if self.bitcnt == 0 {
-            self.refill();
-            if self.bitcnt == 0 {
-                return 1; // past end of input: bitstream stuffing
-            }
-        }
-        let bit = (self.bitbuf >> 63) as u32;
-        self.bitbuf <<= 1;
-        self.bitcnt -= 1;
-        bit
-    }
-
-    /// Read `n` (≤ 32) bits MSB-first, padding past end-of-input with 1s.
+    /// Number of input bits the arithmetic engine has consumed, as the 9-bit
+    /// engine of the specification counts them (the read-ahead is not included).
     #[inline]
-    fn read_bits(&mut self, n: u32) -> u32 {
-        if self.bitcnt < n {
-            self.refill();
-        }
-        if self.bitcnt >= n {
-            // Fast path: all n bits are in the reservoir.
-            let v = (self.bitbuf >> (64 - n)) as u32;
-            self.bitbuf <<= n;
-            self.bitcnt -= n;
-            v
-        } else {
-            // Slow path near end of input: take what we have, stuff the rest.
-            let mut v = 0u32;
-            for _ in 0..n {
-                v = (v << 1) | self.next_bit();
-            }
-            v
-        }
+    fn bit_position(&self) -> usize {
+        (self.next * 8).saturating_sub((23 - self.bits_needed) as usize)
     }
 
-    #[inline]
-    fn renorm(&mut self) {
-        // range ∈ [1, 510]; shift left until bit 8 (value 256) is set, then pull
-        // the same number of fresh bits into offset in one batched read.
-        if self.range < 256 {
-            let shift = self.range.leading_zeros() - 23; // = 8 - floor(log2(range))
-            self.range <<= shift;
-            self.offset = (self.offset << shift) | self.read_bits(shift);
-        }
-    }
-
-    /// Decode one context-coded bin (HEVC Table 9-15 DecodeDecision).
+    /// Decode one context-coded bin (HEVC §9.3.4.3.2 DecodeDecision).
+    ///
+    /// Branchless: residual bins are often close to random, so a branch between
+    /// the most and least probable symbol mispredicts constantly. Both outcomes
+    /// are computed and one is selected.
     #[inline(always)]
     pub(crate) fn decode_bin(&mut self, ctx: &mut CtxModel) -> u8 {
         let packed_state = ctx.state;
         debug_assert!(packed_state < 128);
-        let mps = (packed_state >> 6) & 1;
-        let decision = DECISION_TABLE[packed_state as usize][(self.range >> 6) as usize & 3];
-        let lps = decision & 0xff;
-        let next_mps = (decision >> 8) as u8;
-        let next_lps = (decision >> 16) as u8;
-
-        self.range -= lps;
-        if self.offset >= self.range {
-            self.offset -= self.range;
-            self.range = lps;
-            ctx.state = next_lps;
-            self.renorm();
-            mps ^ 1
-        } else {
-            ctx.state = next_mps;
-            self.renorm();
-            mps
-        }
+        let entry = DECISION_TABLE[packed_state as usize];
+        // Bits 6..7 of ivlCurrRange, times 8, select the rangeLPS byte.
+        let lps = u64::from((entry >> ((self.range >> (SHIFT + 3)) & 24)) as u8) << SHIFT;
+        let range = self.range.wrapping_sub(lps);
+        let (below, is_mps) = self.value.overflowing_sub(range);
+        let value = select_unpredictable(is_mps, self.value, below);
+        let range = select_unpredictable(is_mps, range, lps);
+        ctx.state = (entry >> select_unpredictable(is_mps, 32u32, 40u32)) as u8;
+        let bin = ((packed_state >> 6) & 1) ^ u8::from(!is_mps);
+        // Renormalize: no shift or one bit after the most probable symbol, up
+        // to seven after the least probable one.
+        let shift = range.leading_zeros();
+        self.range = range << (shift & 63);
+        self.value = value << (shift & 63);
+        self.bits_needed += shift as i32;
+        self.refill();
+        bin
     }
 
     /// Align the arithmetic engine before coefficient bypass syntax when
     /// `cabac_bypass_alignment_enabled_flag` and `escapeDataPresent` are set.
-    /// HEVC §9.3.4.3.6 changes only the current range; the offset and input
-    /// position remain untouched.
+    /// HEVC §9.3.4.3.6 changes only the current range; the input position is
+    /// untouched. In a conforming stream the offset is already below 256;
+    /// masking keeps `offset < range` for corrupt input too.
     #[inline(always)]
     pub(crate) fn align_bypass(&mut self) {
-        self.range = 256;
+        self.range = 256 << SHIFT;
+        self.value &= self.range - 1;
     }
 
-    /// Decode one bypass bin (HEVC §9.3.4.2 DecodeBypass).
+    /// Decode one bypass bin (HEVC §9.3.4.3.4 DecodeBypass).
     #[inline(always)]
     pub(crate) fn decode_bypass(&mut self) -> u8 {
-        self.offset = (self.offset << 1) | self.next_bit();
-        if self.offset >= self.range {
-            self.offset -= self.range;
-            1
-        } else {
-            0
-        }
+        // Halve the range instead of doubling the offset, which has no spare
+        // bit at the top of its register.
+        let half = self.range >> 1;
+        let bin = self.value >= half;
+        self.value = self.value.wrapping_sub(if bin { half } else { 0 }) << 1;
+        self.bits_needed += 1;
+        self.refill();
+        u8::from(bin)
     }
 
-    /// Decode `count` consecutive bypass bins and return them MSB-first.
+    /// The next [`PEEK`] bypass bins, MSB-first, without consuming them.
     ///
-    /// The arithmetic dependency remains serial, but the raw input bits are
-    /// fetched in one reservoir operation and `offset` is kept local throughout
-    /// the run.  This is particularly useful for coefficient signs and fixed
-    /// Rice/last-position suffixes.
+    /// Each bypass bin doubles the offset and subtracts the range when it fits:
+    /// one step of a long division, so the whole run is one quotient.
+    #[inline(always)]
+    fn peek_bypass(&self) -> u32 {
+        (self.value >> (SHIFT - PEEK)) as u32 / (self.range >> SHIFT) as u32
+    }
+
+    /// Consume the first `n <= PEEK` of the `bins` from [`peek_bypass`](Self::peek_bypass).
+    #[inline(always)]
+    fn consume_bypass(&mut self, bins: u32, n: u32) {
+        debug_assert!(n <= PEEK);
+        // Wrapping: only corrupt input (offset >= range) can overflow here.
+        let taken = u64::from(bins >> (PEEK - n)).wrapping_mul(self.range >> n);
+        self.value = self.value.wrapping_sub(taken) << n;
+        self.bits_needed += n as i32;
+        self.refill();
+    }
+
+    /// Decode `n <= PEEK` consecutive bypass bins and return them MSB-first.
+    #[inline(always)]
+    pub(crate) fn decode_bypass_run(&mut self, n: u32) -> u32 {
+        let bins = self.peek_bypass();
+        self.consume_bypass(bins, n);
+        // The mask is a no-op unless corrupt input left offset >= range; it
+        // keeps the result within `n` bits for callers that index with it.
+        (bins >> (PEEK - n)) & ((1 << n) - 1)
+    }
+
+    /// Decode `count` (≤ 32) consecutive bypass bins and return them MSB-first.
     #[inline(always)]
     pub(crate) fn decode_bypass_bits(&mut self, count: u32) -> u32 {
         debug_assert!(count <= 32);
         if count == 0 {
-            return 0;
+            0
+        } else if count <= 16 {
+            self.decode_bypass_run(count)
+        } else {
+            let high = self.decode_bypass_run(count - 16);
+            (high << 16) | self.decode_bypass_run(16)
         }
-
-        let raw = self.read_bits(count);
-        let range = self.range;
-        let mut offset = self.offset;
-        let mut bins = 0u32;
-        for shift in (0..count).rev() {
-            offset = (offset << 1) | ((raw >> shift) & 1);
-            let bin = (offset >= range) as u32;
-            offset -= range * bin;
-            bins = (bins << 1) | bin;
-        }
-        self.offset = offset;
-        bins
     }
 
-    /// Decode the sign bins of one coefficient group.
+    /// Decode `coeff_abs_level_remaining` (§9.3.3.11) when all of its bins fit
+    /// in one [`PEEK`], as nearly all do: a unary prefix, then a Rice suffix or
+    /// an EG(k+1) escape. Returns `None`, consuming nothing, for longer codes.
+    /// Not valid with `extended_precision_processing_flag` (limited EGk).
     #[inline(always)]
-    pub(crate) fn decode_coeff_signs(&mut self, count: u32, is_intra: bool) -> u32 {
-        let range = self.range;
-        if !is_intra
-            || !(8..=16).contains(&count)
-            || !(256..=511).contains(&range)
-            || self.offset >= range
-        {
-            return self.decode_bypass_bits(count);
+    pub(crate) fn decode_short_remaining(&mut self, rice: u32) -> Option<u32> {
+        let bins = self.peek_bypass();
+        let prefix = (!(bins << (u32::BITS - PEEK))).leading_zeros();
+        // The suffix has `rice` bits, plus one more per prefix bin above 3.
+        let escape = prefix.saturating_sub(3);
+        let n = prefix + 1 + rice + escape;
+        if n > PEEK {
+            return None;
         }
-
-        // Each bypass bin is one quotient bit, with the decoder offset as
-        // the remainder. For at most 16 bins the combined numerator is
-        // below 2^25. The reciprocal gives the exact quotient or one less.
-        let combined = (self.offset << count) | self.read_bits(count);
-        let reciprocal = BYPASS_RECIPROCALS[(range - 256) as usize];
-        let quotient = ((u64::from(combined) * u64::from(reciprocal)) >> 32) as u32;
-        let remainder = combined - quotient * range;
-        let correction = u32::from(remainder >= range);
-        self.offset = remainder - correction * range;
-        quotient + correction
+        self.consume_bypass(bins, n);
+        let suffix = (bins >> (PEEK - n)) & ((1 << (rice + escape)) - 1);
+        let base = if prefix <= 3 {
+            prefix
+        } else {
+            (1 << escape) + 2
+        };
+        Some((base << rice) + suffix)
     }
 
-    /// Decode terminate bin (end_of_slice / end_of_sub_stream).
+    /// Decode terminate bin (end_of_slice / end_of_sub_stream / pcm_flag).
     #[inline]
     pub(crate) fn decode_terminate(&mut self) -> u8 {
-        self.range -= 2;
-        if self.offset >= self.range {
+        // The floor only matters for corrupt input that keeps terminating
+        // without re-initializing; it keeps the range non-zero.
+        self.range = self.range.wrapping_sub(2 << SHIFT).max(2 << SHIFT);
+        if self.value >= self.range {
             1
         } else {
-            self.renorm();
+            let shift = self.range.leading_zeros();
+            self.range <<= shift & 63;
+            self.value <<= shift & 63;
+            self.bits_needed += shift as i32;
+            self.refill();
             0
         }
     }
-}
 
-impl<'a> CabacDecoder<'a> {
-    /// Byte-align: discard buffered bits so the next read starts on a byte
-    /// boundary (WPP). The raw bit-reader position (bits consumed from `data`)
-    /// is `byte_pos*8 - bitcnt`; rounding that up to the next byte boundary
-    /// gives `byte_pos - bitcnt/8` regardless of whether we are mid-byte.
+    /// Byte-align: drop the read-ahead so the next read starts on the byte
+    /// boundary at or after the engine's consumed position (WPP, PCM). After a
+    /// terminating bin that position already includes the stop bit.
     pub(crate) fn byte_align(&mut self) {
-        self.byte_pos -= (self.bitcnt / 8) as usize;
-        self.bitbuf = 0;
-        self.bitcnt = 0;
+        let byte = self.bit_position().div_ceil(8).min(self.data.len());
+        self.next = byte;
+        self.value = 0;
+        self.bits_needed = 23;
+        self.raw_bit_pos = byte * 8;
     }
 
-    /// Re-prime the engine from the current byte position (WPP row start).
+    /// Re-prime the engine from the current byte-aligned position (WPP row start).
     pub(crate) fn reinit_engine(&mut self) {
-        self.range = 510;
-        self.offset = 0;
-        self.bitbuf = 0;
-        self.bitcnt = 0;
-        self.offset = self.read_bits(9);
+        self.byte_align();
+        self.prime();
     }
 
-    /// Re-prime CABAC after byte-aligned PCM samples. Fixed-length reads may
-    /// have prefetched whole bytes, which must be returned before the reservoir
-    /// is cleared by arithmetic-engine initialization.
+    /// Re-prime CABAC after byte-aligned PCM samples, starting at the byte
+    /// boundary at or after the last raw bit read.
     pub(crate) fn reinit_after_pcm(&mut self) {
-        self.byte_align();
-        self.reinit_engine();
+        self.next = self.raw_bit_pos.div_ceil(8).min(self.data.len());
+        self.prime();
     }
 
     /// Read `n` (≤ 32) raw bits from the stream, MSB-first. Used for PCM sample
     /// data (§7.3.8.5 / §9.3.1), which is coded as fixed-length uncompressed bits
-    /// between an engine byte-alignment and a subsequent re-initialization.
+    /// between [`byte_align`](Self::byte_align) and
+    /// [`reinit_after_pcm`](Self::reinit_after_pcm).
     pub(crate) fn read_pcm_bits(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 32);
         if n == 0 {
             return 0;
         }
-        self.read_bits(n)
+        let mut bytes = [0xffu8; 8];
+        if let Some(rest) = self.data.get(self.raw_bit_pos / 8..) {
+            let len = rest.len().min(8);
+            bytes[..len].copy_from_slice(&rest[..len]);
+        }
+        let word = u64::from_be_bytes(bytes) << (self.raw_bit_pos % 8);
+        self.raw_bit_pos += n as usize;
+        (word >> (64 - n)) as u32
     }
 }
 
@@ -380,21 +433,149 @@ impl<'a> CabacDecoder<'a> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pcm_reinit_preserves_prefetched_cabac_bytes() {
-        let data = [0x80, 0x00, 0x12, 0x34, 0xab, 0xcd, 0xef, 0x42];
-        let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+    /// The arithmetic decoder exactly as §9.3.4.3 writes it: 9-bit registers
+    /// and one input bit at a time, with ones past the end of the input.
+    struct Reference<'a> {
+        data: &'a [u8],
+        /// Bits consumed, never beyond the end of `data`.
+        pos: usize,
+        range: u32,
+        offset: u32,
+    }
 
-        // A terminated CABAC segment aligns to byte 2; consume two bytes of
-        // raw PCM while refill deliberately prefetches beyond them.
-        dec.byte_align();
-        assert_eq!(dec.read_pcm_bits(16), 0x1234);
-        dec.reinit_after_pcm();
+    impl<'a> Reference<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            let mut dec = Reference {
+                data,
+                pos: 0,
+                range: 510,
+                offset: 0,
+            };
+            dec.offset = dec.read_bits(9);
+            dec
+        }
 
-        // Reinitialization must begin at byte 4, not at the end of the refill.
+        fn read_bit(&mut self) -> u32 {
+            match self.data.get(self.pos / 8) {
+                Some(byte) => {
+                    let bit = (byte >> (7 - self.pos % 8)) & 1;
+                    self.pos += 1;
+                    u32::from(bit)
+                }
+                None => 1,
+            }
+        }
+
+        fn read_bits(&mut self, n: u32) -> u32 {
+            (0..n).fold(0, |v, _| (v << 1) | self.read_bit())
+        }
+
+        fn renorm(&mut self) {
+            while self.range < 256 {
+                self.range <<= 1;
+                self.offset = (self.offset << 1) | self.read_bit();
+            }
+        }
+
+        fn decode_bin(&mut self, ctx: &mut CtxModel) -> u8 {
+            let state = usize::from(ctx.state & 63);
+            let mps = (ctx.state >> 6) & 1;
+            let lps = u32::from(RANGE_TAB_LPS[state][(self.range >> 6) as usize & 3]);
+            self.range -= lps;
+            let bin = if self.offset >= self.range {
+                self.offset -= self.range;
+                self.range = lps;
+                let next_mps = if state == 0 { mps ^ 1 } else { mps };
+                ctx.state = TRANS_IDX_LPS[state] | (next_mps << 6);
+                mps ^ 1
+            } else {
+                ctx.state = TRANS_IDX_MPS[state] | (mps << 6);
+                mps
+            };
+            self.renorm();
+            bin
+        }
+
+        fn decode_bypass(&mut self) -> u8 {
+            self.offset = (self.offset << 1) | self.read_bit();
+            if self.offset >= self.range {
+                self.offset -= self.range;
+                1
+            } else {
+                0
+            }
+        }
+
+        fn decode_bypass_bits(&mut self, n: u32) -> u32 {
+            (0..n).fold(0, |v, _| (v << 1) | u32::from(self.decode_bypass()))
+        }
+
+        /// coeff_abs_level_remaining without extended precision (§9.3.3.11).
+        fn decode_remaining(&mut self, rice: u32) -> u32 {
+            let mut prefix = 0u32;
+            while prefix < 32 && self.decode_bypass() != 0 {
+                prefix += 1;
+            }
+            if prefix <= 3 {
+                (prefix << rice) + self.decode_bypass_bits(rice)
+            } else {
+                let escape = prefix - 3;
+                (((1 << escape) + 2) << rice) + self.decode_bypass_bits(escape + rice)
+            }
+        }
+
+        fn decode_terminate(&mut self) -> u8 {
+            self.range -= 2;
+            if self.offset >= self.range {
+                1
+            } else {
+                self.renorm();
+                0
+            }
+        }
+
+        fn byte_align(&mut self) {
+            self.pos = self.pos.div_ceil(8) * 8;
+        }
+
+        fn reinit(&mut self) {
+            self.range = 510;
+            self.offset = self.read_bits(9);
+        }
+    }
+
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 24) as u32
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    fn range_of(dec: &CabacDecoder<'_>) -> u32 {
+        (dec.range >> SHIFT) as u32
+    }
+
+    fn offset_of(dec: &CabacDecoder<'_>) -> u32 {
+        (dec.value >> SHIFT) as u32
+    }
+
+    /// Both engines agree on the registers and on the consumed position, which
+    /// the reference stops counting at the end of the input.
+    fn assert_same_state(dec: &CabacDecoder<'_>, reference: &Reference<'_>, what: &str) {
+        assert_eq!(range_of(dec), reference.range, "range after {what}");
+        assert_eq!(offset_of(dec), reference.offset, "offset after {what}");
         assert_eq!(
-            dec.offset,
-            (u32::from(data[4]) << 1) | u32::from(data[5] >> 7)
+            dec.bit_position().min(reference.data.len() * 8),
+            reference.pos,
+            "position after {what}"
         );
     }
 
@@ -407,158 +588,298 @@ mod tests {
             let lps_mps = if state == 0 { mps ^ 1 } else { mps };
             let expected_lps = TRANS_IDX_LPS[state] | (lps_mps << 6);
 
-            for range_class in 0..4 {
-                let decision = DECISION_TABLE[usize::from(packed_state)][range_class];
-                assert_eq!(
-                    decision & 0xff,
-                    u32::from(RANGE_TAB_LPS[state][range_class])
-                );
-                assert_eq!((decision >> 8) as u8, expected_mps);
-                assert_eq!((decision >> 16) as u8, expected_lps);
+            let entry = DECISION_TABLE[usize::from(packed_state)];
+            for (range_class, &lps) in RANGE_TAB_LPS[state].iter().enumerate() {
+                assert_eq!((entry >> (8 * range_class)) as u8, lps);
             }
+            assert_eq!((entry >> 32) as u8, expected_mps);
+            assert_eq!((entry >> 40) as u8, expected_lps);
         }
     }
 
+    /// Random mixes of every operation, on inputs short enough that many runs
+    /// decode far past the end, must match the bit-serial reference exactly.
     #[test]
-    fn batched_bypass_matches_single_bin_decoding() {
-        let data = [
-            0x55, 0xaa, 0x13, 0x7c, 0xe1, 0x09, 0xb6, 0x42, 0xfd, 0x18, 0x83, 0x6d, 0x24, 0xc7,
-            0x5a, 0x91,
-        ];
-
-        for warmup in 0..16 {
-            for count in 0..=32 {
-                let mut scalar = CabacDecoder::new_borrowed(&data).unwrap();
-                let mut batched = CabacDecoder::new_borrowed(&data).unwrap();
-
-                for _ in 0..warmup {
-                    assert_eq!(scalar.decode_bypass(), batched.decode_bypass());
-                }
-
-                let mut expected = 0u32;
-                for _ in 0..count {
-                    expected = (expected << 1) | u32::from(scalar.decode_bypass());
-                }
-                assert_eq!(batched.decode_bypass_bits(count), expected);
-                assert_eq!(batched.range, scalar.range);
-                assert_eq!(batched.offset, scalar.offset);
-                assert_eq!(
-                    batched.byte_pos * 8 - batched.bitcnt as usize,
-                    scalar.byte_pos * 8 - scalar.bitcnt as usize
-                );
-
-                // Batched reading may prefetch a different number of whole
-                // bytes, but subsequent arithmetic bins and byte alignment
-                // must remain identical.
-                for _ in 0..64 {
-                    assert_eq!(batched.decode_bypass(), scalar.decode_bypass());
-                }
-                assert_eq!(batched.offset, scalar.offset);
-                batched.byte_align();
-                scalar.byte_align();
-                assert_eq!(batched.byte_pos, scalar.byte_pos);
+    fn random_operations_match_reference() {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for round in 0..4000 {
+            let len = 2 + rng.below(if round % 4 == 0 { 8 } else { 96 }) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            // Skewed inputs reach long bypass prefixes and deep context states.
+            match round % 5 {
+                0 => data.iter_mut().for_each(|b| *b |= rng.next() as u8),
+                1 => data.iter_mut().for_each(|b| *b &= rng.next() as u8),
+                _ => {}
             }
-        }
-    }
+            // ivlOffset 510 and 511 are not allowed at initialization.
+            data[0] &= 0x7f;
 
-    #[test]
-    fn batched_bypass_matches_after_context_bins() {
-        let data = [
-            0x8d, 0x27, 0xf4, 0x19, 0xa6, 0x53, 0x0b, 0xdc, 0x71, 0x3e, 0x95, 0x42, 0xe8, 0x16,
-            0xbf, 0x64, 0x29, 0xd3, 0x7a, 0x05, 0xc1, 0x9e, 0x38, 0x57,
-        ];
+            let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+            let mut reference = Reference::new(&data);
+            assert_same_state(&dec, &reference, "init");
 
-        for decision_count in 0..32 {
-            for bypass_count in 0..=32 {
-                let mut scalar = CabacDecoder::new_borrowed(&data).unwrap();
-                let mut batched = CabacDecoder::new_borrowed(&data).unwrap();
-                let mut scalar_ctx = CtxModel::new(17, 0);
-                let mut batched_ctx = scalar_ctx;
+            let mut contexts: Vec<CtxModel> = (0..8)
+                .map(|_| CtxModel::new(rng.below(63) as u8, rng.below(2) as u8))
+                .collect();
+            let mut ref_contexts = contexts.clone();
 
-                for i in 0..decision_count {
-                    assert_eq!(
-                        scalar.decode_bin(&mut scalar_ctx),
-                        batched.decode_bin(&mut batched_ctx)
-                    );
-                    // Exercise the exact residual pattern: context bins with
-                    // occasional single bypass bins before a batched sign/Rice
-                    // suffix. This catches offset-only drift that a range-only
-                    // lockstep trace cannot see.
-                    if i % 3 == 2 {
-                        assert_eq!(scalar.decode_bypass(), batched.decode_bypass());
-                    }
-                }
-
-                let mut expected = 0u32;
-                for _ in 0..bypass_count {
-                    expected = (expected << 1) | u32::from(scalar.decode_bypass());
-                }
-                assert_eq!(batched.decode_bypass_bits(bypass_count), expected);
-                assert_eq!(batched.range, scalar.range);
-                assert_eq!(batched.offset, scalar.offset);
-                assert_eq!(batched_ctx.state, scalar_ctx.state);
-                assert_eq!(
-                    batched.byte_pos * 8 - batched.bitcnt as usize,
-                    scalar.byte_pos * 8 - scalar.bitcnt as usize
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn coefficient_sign_batch_matches_generic_bypass() {
-        let short = [0x00, 0x77];
-        let full = [0x41, 0x00, 0xfe, 0xc3, 0x18, 0x5f, 0x20, 0x16, 0x84];
-        for data in [short.as_slice(), full.as_slice()] {
-            for range in 255..=512 {
-                for count in 7..=17 {
-                    for offset in [0, 1, range / 2, range - 1, range, range + 1] {
-                        let mut expected = CabacDecoder::new_borrowed(data).unwrap();
-                        expected.range = range;
-                        expected.offset = offset;
-                        let mut signs = CabacDecoder::new_borrowed(data).unwrap();
-                        signs.range = range;
-                        signs.offset = offset;
-
+            for step in 0..200 {
+                let what = match rng.below(16) {
+                    0..=6 => {
+                        let i = rng.below(8) as usize;
                         assert_eq!(
-                            signs.decode_coeff_signs(count, true),
-                            expected.decode_bypass_bits(count),
-                            "range {range}, offset {offset}, count {count}"
+                            dec.decode_bin(&mut contexts[i]),
+                            reference.decode_bin(&mut ref_contexts[i]),
+                            "round {round} step {step}"
                         );
-                        assert_eq!(signs.offset, expected.offset);
-                        assert_eq!(signs.range, expected.range);
-                        assert_eq!(signs.bitbuf, expected.bitbuf);
-                        assert_eq!(signs.bitcnt, expected.bitcnt);
-                        assert_eq!(signs.byte_pos, expected.byte_pos);
+                        assert_eq!(contexts[i].state, ref_contexts[i].state);
+                        "decode_bin"
                     }
-                }
+                    7 | 8 => {
+                        assert_eq!(dec.decode_bypass(), reference.decode_bypass());
+                        "decode_bypass"
+                    }
+                    9 | 10 => {
+                        let n = rng.below(33);
+                        assert_eq!(dec.decode_bypass_bits(n), reference.decode_bypass_bits(n));
+                        "decode_bypass_bits"
+                    }
+                    11 => {
+                        let n = rng.below(PEEK + 1);
+                        assert_eq!(dec.decode_bypass_run(n), reference.decode_bypass_bits(n));
+                        "decode_bypass_run"
+                    }
+                    12 | 13 => {
+                        let rice = rng.below(6);
+                        match dec.decode_short_remaining(rice) {
+                            Some(value) => {
+                                assert_eq!(value, reference.decode_remaining(rice));
+                            }
+                            // Nothing was consumed: the caller falls back to
+                            // single bins, which other arms cover.
+                            None => assert_same_state(&dec, &reference, "long remaining"),
+                        }
+                        "decode_short_remaining"
+                    }
+                    14 => {
+                        // Alignment is only defined for offsets below 256.
+                        if reference.offset < 256 {
+                            dec.align_bypass();
+                            reference.range = 256;
+                        }
+                        "align_bypass"
+                    }
+                    _ => {
+                        let bin = dec.decode_terminate();
+                        assert_eq!(bin, reference.decode_terminate());
+                        if bin == 1 {
+                            dec.byte_align();
+                            reference.byte_align();
+                            assert_eq!(dec.next, reference.pos / 8);
+                            dec.reinit_engine();
+                            reference.reinit();
+                            if reference.offset >= 510 {
+                                break;
+                            }
+                        }
+                        "decode_terminate"
+                    }
+                };
+                assert_same_state(&dec, &reference, what);
             }
         }
     }
 
+    /// Codes too long for one peek must be refused without consuming anything.
     #[test]
-    fn bypass_alignment_changes_only_range() {
-        let data = [0x96, 0x35, 0xca, 0x71, 0x0f, 0xe4, 0x58, 0xa2];
-        let mut cab = CabacDecoder::new_borrowed(&data).unwrap();
-        let mut ctx = CtxModel::new(23, 1);
-
-        // Put the engine into a non-trivial state first; alignment must not
-        // consume input, renormalize, or alter the arithmetic offset.
-        for _ in 0..5 {
-            let _ = cab.decode_bin(&mut ctx);
+    fn short_remaining_refuses_long_codes() {
+        let mut rng = XorShift(0x0bad_cafe_dead_beef);
+        let mut refused = 0;
+        for _ in 0..2000 {
+            // Mostly-ones input produces long unary prefixes.
+            let mut data: Vec<u8> = (0..24).map(|_| (rng.next() | rng.next()) as u8).collect();
+            data[0] &= 0x7f;
+            let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+            let mut reference = Reference::new(&data);
+            for _ in 0..rng.below(8) {
+                assert_eq!(dec.decode_bypass(), reference.decode_bypass());
+            }
+            let rice = rng.below(5);
+            let before = (dec.value, dec.range, dec.bits_needed, dec.next);
+            match dec.decode_short_remaining(rice) {
+                Some(value) => assert_eq!(value, reference.decode_remaining(rice)),
+                None => {
+                    refused += 1;
+                    assert_eq!(before, (dec.value, dec.range, dec.bits_needed, dec.next));
+                }
+            }
+            // A Rice parameter above PEEK can never fit.
+            let before = (dec.value, dec.range, dec.bits_needed, dec.next);
+            assert_eq!(dec.decode_short_remaining(PEEK + rice), None);
+            assert_eq!(before, (dec.value, dec.range, dec.bits_needed, dec.next));
+            assert_same_state(&dec, &reference, "remaining");
         }
-        let offset = cab.offset;
-        let byte_pos = cab.byte_pos;
-        let bitbuf = cab.bitbuf;
-        let bitcnt = cab.bitcnt;
+        assert!(refused > 0, "no long code was exercised");
+    }
 
-        cab.range = 319;
-        cab.align_bypass();
+    /// Seeking to an entry point must behave exactly like a fresh engine on
+    /// the rest of the payload, including PCM reads and re-initialization.
+    #[test]
+    fn seek_matches_an_engine_on_the_tail() {
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for round in 0..1500 {
+            let len = 2 + rng.below(80) as usize;
+            let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            let offset = rng.below(len as u32 + 3) as usize;
 
-        assert_eq!(cab.range, 256);
-        assert_eq!(cab.offset, offset);
-        assert_eq!(cab.byte_pos, byte_pos);
-        assert_eq!(cab.bitbuf, bitbuf);
-        assert_eq!(cab.bitcnt, bitcnt);
+            let mut seeked = CabacDecoder::new(&data).unwrap();
+            // Disturb the engine first: a seek must not depend on its state.
+            for _ in 0..rng.below(40) {
+                seeked.decode_bypass();
+            }
+            let Some(tail) = data.get(offset..).filter(|tail| tail.len() >= 2) else {
+                assert!(seeked.seek(offset).is_err(), "round {round}");
+                continue;
+            };
+            seeked.seek(offset).unwrap();
+            let mut fresh = CabacDecoder::new_borrowed(tail).unwrap();
+
+            let mut contexts = [CtxModel::new(rng.below(63) as u8, rng.below(2) as u8); 4];
+            let mut fresh_contexts = contexts;
+            for step in 0..120 {
+                let what = format!("round {round} step {step}");
+                match rng.below(12) {
+                    0..=4 => {
+                        let i = rng.below(4) as usize;
+                        assert_eq!(
+                            seeked.decode_bin(&mut contexts[i]),
+                            fresh.decode_bin(&mut fresh_contexts[i]),
+                            "{what}"
+                        );
+                    }
+                    5 | 6 => {
+                        let n = 1 + rng.below(32);
+                        assert_eq!(
+                            seeked.decode_bypass_bits(n),
+                            fresh.decode_bypass_bits(n),
+                            "{what}"
+                        );
+                    }
+                    7 => assert_eq!(
+                        seeked.decode_terminate(),
+                        fresh.decode_terminate(),
+                        "{what}"
+                    ),
+                    8 => {
+                        seeked.reinit_engine();
+                        fresh.reinit_engine();
+                    }
+                    9 => {
+                        seeked.byte_align();
+                        fresh.byte_align();
+                        let n = rng.below(33);
+                        assert_eq!(seeked.read_pcm_bits(n), fresh.read_pcm_bits(n), "{what}");
+                        seeked.reinit_after_pcm();
+                        fresh.reinit_after_pcm();
+                    }
+                    _ => assert_eq!(seeked.decode_bypass(), fresh.decode_bypass(), "{what}"),
+                }
+                assert_eq!(seeked.range, fresh.range, "{what}");
+                assert_eq!(seeked.value, fresh.value, "{what}");
+                assert_eq!(
+                    seeked.bit_position(),
+                    offset * 8 + fresh.bit_position(),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A reset reuses the payload buffer and replaces its contents entirely.
+    #[test]
+    fn reset_replaces_the_payload() {
+        let first = [0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11];
+        let second = [0x40, 0x41, 0x42];
+        let mut dec = CabacDecoder::new(&first).unwrap();
+        dec.seek(5).unwrap();
+        dec.reset_with(&second).unwrap();
+        let fresh = CabacDecoder::new_borrowed(&second).unwrap();
+        assert_eq!((dec.range, dec.value), (fresh.range, fresh.value));
+        assert_eq!(dec.bit_position(), fresh.bit_position());
+        // Offsets are relative to the new payload, which is shorter.
+        assert!(dec.seek(2).is_err());
+        assert!(dec.seek(1).is_ok());
+        assert!(dec.reset_with(&[0x00]).is_err());
+    }
+
+    #[test]
+    fn pcm_reinit_resumes_after_the_raw_samples() {
+        let data = [0x80, 0x00, 0x12, 0x34, 0xab, 0xcd, 0xef, 0x42];
+        let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+
+        // A terminated CABAC segment aligns to byte 2; consume two bytes of raw
+        // PCM even though the engine had read far ahead of them.
+        dec.byte_align();
+        assert_eq!(dec.read_pcm_bits(16), 0x1234);
+        dec.reinit_after_pcm();
+
+        // Reinitialization must begin at byte 4, not at the read-ahead.
+        assert_eq!(
+            offset_of(&dec),
+            (u32::from(data[4]) << 1) | u32::from(data[5] >> 7)
+        );
+        assert_eq!(dec.bit_position(), 4 * 8 + 9);
+    }
+
+    #[test]
+    fn pcm_bits_cross_bytes_and_pad_with_ones() {
+        let data = [0x00, 0x00, 0b1010_0101, 0b1100_0011, 0x0f];
+        let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+        dec.byte_align();
+        assert_eq!(dec.read_pcm_bits(3), 0b101);
+        assert_eq!(dec.read_pcm_bits(7), 0b001_0111);
+        assert_eq!(dec.read_pcm_bits(0), 0);
+        assert_eq!(dec.read_pcm_bits(6), 0b00_0011);
+        // One real byte left, then stuffing.
+        assert_eq!(dec.read_pcm_bits(32), 0x0fff_ffff);
+        assert_eq!(dec.read_pcm_bits(32), u32::MAX);
+        dec.reinit_after_pcm();
+        assert_eq!(offset_of(&dec), 0x1ff);
+    }
+
+    /// Corrupt input can leave `offset >= range`. Nothing may panic, and bypass
+    /// runs must stay within the requested width for callers that index.
+    #[test]
+    fn corrupt_state_stays_in_bounds() {
+        let data = [0xff; 16];
+        let mut rng = XorShift(0x1234_5678_9abc_def1);
+        for _ in 0..200 {
+            // Initial offset 511 is already above the range of 510.
+            let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+            let mut ctx = CtxModel::new(rng.below(63) as u8, rng.below(2) as u8);
+            for _ in 0..300 {
+                match rng.below(6) {
+                    0 => {
+                        dec.decode_bin(&mut ctx);
+                        assert!(ctx.state < 128);
+                    }
+                    1 => {
+                        dec.decode_bypass();
+                    }
+                    2 => {
+                        let n = rng.below(33);
+                        let bins = dec.decode_bypass_bits(n);
+                        assert!(u64::from(bins) < 1u64 << n);
+                    }
+                    3 => {
+                        dec.decode_short_remaining(rng.below(8));
+                    }
+                    4 => {
+                        dec.decode_terminate();
+                    }
+                    _ => dec.align_bypass(),
+                }
+            }
+        }
     }
 }

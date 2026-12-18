@@ -338,6 +338,23 @@ fn decode_remaining(
     extended_precision: bool,
     bit_depth: u8,
 ) -> u32 {
+    // Nearly every code is short enough to come out of one bypass division.
+    if !extended_precision && let Some(value) = dec.decode_short_remaining(rice) {
+        return value;
+    }
+    decode_long_remaining(dec, rice, extended_precision, bit_depth)
+}
+
+/// `coeff_abs_level_remaining` one bin at a time: long escape codes and the
+/// limited EGk of extended_precision_processing_flag.
+#[cold]
+#[inline(never)]
+fn decode_long_remaining(
+    dec: &mut CabacDecoder<'_>,
+    rice: u32,
+    extended_precision: bool,
+    bit_depth: u8,
+) -> u32 {
     // The TR prefix has at most four one-bins. Quotients 0..3 carry a fixed
     // Rice suffix; the all-ones prefix enters EG(k+1), or limited EG(k+1) when
     // extended_precision_processing_flag is enabled (§9.3.3.11).
@@ -389,6 +406,62 @@ pub(crate) struct RextResidual {
 /// 1=vertical residual DPCM.
 pub(crate) type RdpcmDir = Option<u8>;
 
+/// Parsed residual levels of one transform block (up to 32×32, row-major),
+/// reused for every block.
+///
+/// [`residual_coding`] only writes levels inside coded 4×4 groups, so the
+/// scratch remembers which groups the previous block wrote and clears just
+/// those for the next one instead of the whole block.
+pub(crate) struct CoeffScratch {
+    levels: Box<[i32; 1024]>,
+    /// log2 size of the block the levels belong to.
+    log2_size: u32,
+    /// Groups of that block that may hold nonzero levels: bit `gx + gy * (size / 4)`.
+    coded_groups: u64,
+}
+
+impl CoeffScratch {
+    /// `levels` must be all zero.
+    pub(crate) fn new(levels: Box<[i32; 1024]>) -> Self {
+        Self {
+            levels,
+            log2_size: 2,
+            coded_groups: 0,
+        }
+    }
+
+    /// Zero the levels of the previous block and start one of `1 << log2_size`
+    /// samples a side.
+    #[inline]
+    fn begin_block(&mut self, log2_size: u32) {
+        let n = 1usize << self.log2_size;
+        let groups = n / 4;
+        let mut coded = std::mem::take(&mut self.coded_groups);
+        self.log2_size = log2_size;
+        if coded.count_ones() as usize * 4 > groups * groups {
+            self.levels[..n * n].fill(0);
+            return;
+        }
+        while coded != 0 {
+            let group = coded.trailing_zeros() as usize;
+            coded &= coded - 1;
+            let base = (group / groups) * 4 * n + (group % groups) * 4;
+            for row in 0..4 {
+                self.levels[base + row * n..][..4].fill(0);
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for CoeffScratch {
+    type Target = [i32];
+
+    #[inline]
+    fn deref(&self) -> &[i32] {
+        &self.levels[..]
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn residual_coding(
     dec: &mut CabacDecoder<'_>,
@@ -401,10 +474,16 @@ pub(crate) fn residual_coding(
     transform_skip_ctx: Option<usize>, // Some(ctx_idx) if transform_skip allowed (TU≤4)
     transquant_bypass: bool,
     rext: &RextResidual,
-    coeffs: &mut [i32],
+    scratch: &mut CoeffScratch,
 ) -> (bool, usize, u64, i32, RdpcmDir) {
     let n = 1usize << log2_ts;
-    coeffs[..n * n].fill(0);
+    scratch.begin_block(log2_ts);
+    let CoeffScratch {
+        levels: coeffs,
+        coded_groups: written_groups,
+        ..
+    } = scratch;
+    let coeffs = &mut coeffs[..n * n];
     let mut max_x = 0usize;
     let mut max_abs_level = 0i32;
 
@@ -500,6 +579,7 @@ pub(crate) fn residual_coding(
         if !coded {
             continue;
         }
+        *written_groups = csbf;
 
         // Decode flags from high to low so each bit ends up at its scan
         // position. The last coefficient is already known to be significant.
@@ -581,7 +661,7 @@ pub(crate) fn residual_coding(
         // all coded signs form one contiguous bypass run.  Reverse once to make
         // bit j correspond directly to significant entry j.
         let sign_count = sig_len - sign_hidden as usize;
-        let coded_signs = dec.decode_coeff_signs(sign_count as u32, !rext.is_inter) as u16;
+        let coded_signs = dec.decode_bypass_run(sign_count as u32) as u16;
         let sign_mask = if sign_count == 0 {
             0
         } else {
@@ -664,4 +744,43 @@ pub(crate) fn residual_coding(
     }
 
     (transform_skip, max_x, csbf, max_abs_level, rdpcm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CoeffScratch;
+
+    /// However the previous block was marked, the next one starts all zero.
+    #[test]
+    fn coeff_scratch_clears_what_the_previous_block_wrote() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut scratch = CoeffScratch::new(Box::new([0; 1024]));
+        for round in 0..2000 {
+            let log2_size = 2 + (next() % 4) as u32;
+            let n = 1usize << log2_size;
+            let groups = n / 4;
+            scratch.begin_block(log2_size);
+            assert!(scratch.iter().all(|&level| level == 0), "round {round}");
+
+            // Write like residual_coding: only inside groups marked coded,
+            // from none of them to all of them.
+            let density = next() % 5;
+            for group in 0..groups * groups {
+                if next() % 4 >= density {
+                    continue;
+                }
+                scratch.coded_groups |= 1 << group;
+                let base = (group / groups) * 4 * n + (group % groups) * 4;
+                for pos in 0..16 {
+                    scratch.levels[base + (pos / 4) * n + pos % 4] = next() as i32 | 1;
+                }
+            }
+        }
+    }
 }

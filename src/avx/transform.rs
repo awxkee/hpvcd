@@ -478,7 +478,26 @@ fn idct_raw_s32x8<const N: usize>(c: [__m256i; N]) -> [__m256i; N] {
 
 #[target_feature(enable = "avx2")]
 fn inv_dct_n_into_avx2<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, out: &mut [i32]) {
+    match N {
+        4 => inv_dct_n_into_avx2_scratch::<N>(coeff, bit_depth, nx, &mut [0; 16], out),
+        8 => inv_dct_n_into_avx2_scratch::<N>(coeff, bit_depth, nx, &mut [0; 64], out),
+        16 => inv_dct_n_into_avx2_scratch::<N>(coeff, bit_depth, nx, &mut [0; 256], out),
+        _ => inv_dct_n_into_avx2_scratch::<N>(coeff, bit_depth, nx, &mut [0; 1024], out),
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn inv_dct_n_into_avx2_scratch<const N: usize>(
+    coeff: &[i32],
+    bit_depth: u8,
+    nx: usize,
+    tmp: &mut [i32],
+    out: &mut [i32],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(tmp.len() == N * N);
     debug_assert!(coeff.len() >= N * N);
     debug_assert!(out.len() >= N * N);
 
@@ -486,7 +505,6 @@ fn inv_dct_n_into_avx2<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, 
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i32; 32 * 32];
 
     if N == 4 {
         let ncol = 4;
@@ -495,7 +513,7 @@ fn inv_dct_n_into_avx2<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, 
                 std::array::from_fn(|k| load_s32_block::<N>(&coeff[k * N + c..]));
             let raw = idct_raw_s32x8::<N>(src);
             let v = std::array::from_fn(|j| round_shift_clip_i16_s32x8(raw[j], add1, shift1));
-            tr_store_4x4_s32(&mut tmp, N, c, 0, v);
+            tr_store_4x4_s32(tmp, N, c, 0, v);
         }
         for r in (0..N).step_by(4) {
             let src: [__m256i; N] = std::array::from_fn(|k| load_s32_block::<N>(&tmp[k * N + r..]));
@@ -515,7 +533,7 @@ fn inv_dct_n_into_avx2<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, 
         let raw = idct_raw_s32x8::<N>(src);
         for m in (0..N).step_by(8) {
             let v = std::array::from_fn(|j| round_shift_clip_i16_s32x8(raw[m + j], add1, shift1));
-            tr_store_8x8_s32(&mut tmp, N, c, m, v);
+            tr_store_8x8_s32(tmp, N, c, m, v);
         }
     }
 
@@ -1053,7 +1071,7 @@ fn idct_p<const N: usize>(c: &[__m256i; N]) -> [__m256i; N] {
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 fn inv_dct32_pruned_second_pass<const ACTIVE: usize>(
-    tmp: &[i16; 32 * 32],
+    tmp: &[i16],
     add: i32,
     shift: i32,
     out: &mut [i16],
@@ -1076,7 +1094,55 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
     coded_groups: u64,
     out: &mut [i16],
 ) {
+    match N {
+        4 => inv_dct_n_into_avx2_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 16],
+            out,
+        ),
+        8 => inv_dct_n_into_avx2_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 64],
+            out,
+        ),
+        16 => inv_dct_n_into_avx2_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 256],
+            out,
+        ),
+        _ => inv_dct_n_into_avx2_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 1024],
+            out,
+        ),
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn inv_dct_n_into_avx2_16_scratch<const N: usize>(
+    coeff: &[i16],
+    bit_depth: u8,
+    nx: usize,
+    coded_groups: u64,
+    tmp: &mut [i16],
+    out: &mut [i16],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(tmp.len() == N * N);
     debug_assert!(coeff.len() >= N * N);
     debug_assert!(out.len() >= N * N);
 
@@ -1084,13 +1150,12 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i16; 32 * 32];
 
     if N == 4 {
         let src: [__m256i; N] = std::array::from_fn(|k| ld_i16_block::<N>(&coeff[k * N..]));
         let raw = idct_p::<N>(&src);
         let v = std::array::from_fn(|j| round_shift_s32x8(raw[j], add1, shift1));
-        tr_store_4x4_i16(&mut tmp, N, 0, 0, v);
+        tr_store_4x4_i16(tmp, N, 0, 0, v);
 
         let src: [__m256i; N] = std::array::from_fn(|k| ld_i16_block::<N>(&tmp[k * N..]));
         let raw = idct_p::<N>(&src);
@@ -1123,16 +1188,16 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
         };
         for m in (0..N).step_by(8) {
             let v = std::array::from_fn(|j| round_shift_s32x8(raw[m + j], add1, shift1));
-            tr_store_8x8_i16(&mut tmp, N, c, m, v);
+            tr_store_8x8_i16(tmp, N, c, m, v);
         }
     }
 
     if N == 32 && coded_groups != u64::MAX && nx <= 16 {
         // Even within the last SIMD strip, lanes past nx have zero input.
         match nx {
-            ..=4 => inv_dct32_pruned_second_pass::<4>(&tmp, add2, shift2, out),
-            5..=8 => inv_dct32_pruned_second_pass::<8>(&tmp, add2, shift2, out),
-            _ => inv_dct32_pruned_second_pass::<16>(&tmp, add2, shift2, out),
+            ..=4 => inv_dct32_pruned_second_pass::<4>(tmp, add2, shift2, out),
+            5..=8 => inv_dct32_pruned_second_pass::<8>(tmp, add2, shift2, out),
+            _ => inv_dct32_pruned_second_pass::<16>(tmp, add2, shift2, out),
         }
         return;
     }

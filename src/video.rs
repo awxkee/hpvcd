@@ -1246,11 +1246,7 @@ impl VideoDecoder {
                 first_rbsp.len(),
             )
         };
-        let starts0 = if sub0.is_empty() {
-            None
-        } else {
-            Some((cabac0, sub0.as_slice()))
-        };
+        let starts0 = (!sub0.is_empty()).then_some(sub0.as_slice());
         // Try the parallel WPP wavefront first; it decodes the whole picture
         // when eligible. It threads intra decode; P/B slices decode their CABAC
         // serially but still get parallel deblock/SAO from `finish` below. (The
@@ -1334,7 +1330,7 @@ impl VideoDecoder {
         // Both ordered filters use the decoder-owned pool when the picture has
         // enough CTB rows to form independent bands.
         let planes = d.finish_with(Some(&self.pool), Some(&self.pool))?;
-        let (motion, width4, height4) = d.take_motion();
+        let (motion, width4, height4) = d.take_motion()?;
 
         // §8.3.2: every decoded picture is marked "used for short-term reference"
         // when decoded, regardless of NAL type — a sub-layer non-reference (`_N`)

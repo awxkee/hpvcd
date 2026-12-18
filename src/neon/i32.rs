@@ -309,15 +309,33 @@ fn idct_raw_s32x4<const N: usize>(c: [int32x4_t; N]) -> [int32x4_t; N] {
 
 #[target_feature(enable = "neon")]
 fn inv_dct_n_into_neon<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, out: &mut [i32]) {
+    match N {
+        4 => inv_dct_n_scratch_neon::<N>(coeff, bit_depth, nx, &mut [0; 16], out),
+        8 => inv_dct_n_scratch_neon::<N>(coeff, bit_depth, nx, &mut [0; 64], out),
+        16 => inv_dct_n_scratch_neon::<N>(coeff, bit_depth, nx, &mut [0; 256], out),
+        _ => inv_dct_n_scratch_neon::<N>(coeff, bit_depth, nx, &mut [0; 1024], out),
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "neon")]
+fn inv_dct_n_scratch_neon<const N: usize>(
+    coeff: &[i32],
+    bit_depth: u8,
+    nx: usize,
+    tmp: &mut [i32],
+    out: &mut [i32],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
     debug_assert!(coeff.len() >= N * N);
     debug_assert!(out.len() >= N * N);
+    debug_assert!(tmp.len() == N * N);
 
     let shift1 = 7i32;
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i32; 32 * 32];
 
     // Columns >= nx are zero on input; skip them. Stage 1 writes a
     // transposed scratch: tmp[input_column][stage1_row]. That lets stage 2
@@ -329,7 +347,7 @@ fn inv_dct_n_into_neon<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, 
         let raw = idct_raw_s32x4::<N>(src);
         for m in (0..N).step_by(4) {
             let v = std::array::from_fn(|j| round_shift_clip_i16_s32x4(raw[m + j], add1, shift1));
-            tr_store_4x4_s32(&mut tmp, N, c, m, v);
+            tr_store_4x4_s32(tmp, N, c, m, v);
         }
     }
 
