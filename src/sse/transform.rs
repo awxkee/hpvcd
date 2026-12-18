@@ -376,7 +376,26 @@ fn idct_raw_s32x4<const N: usize>(c: [__m128i; N]) -> [__m128i; N] {
 
 #[target_feature(enable = "sse4.1")]
 fn inv_dct_n_into_sse41<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize, out: &mut [i32]) {
+    match N {
+        4 => inv_dct_n_into_sse41_scratch::<N>(coeff, bit_depth, nx, &mut [0; 16], out),
+        8 => inv_dct_n_into_sse41_scratch::<N>(coeff, bit_depth, nx, &mut [0; 64], out),
+        16 => inv_dct_n_into_sse41_scratch::<N>(coeff, bit_depth, nx, &mut [0; 256], out),
+        _ => inv_dct_n_into_sse41_scratch::<N>(coeff, bit_depth, nx, &mut [0; 1024], out),
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn inv_dct_n_into_sse41_scratch<const N: usize>(
+    coeff: &[i32],
+    bit_depth: u8,
+    nx: usize,
+    tmp: &mut [i32],
+    out: &mut [i32],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(tmp.len() == N * N);
     debug_assert!(coeff.len() >= N * N);
     debug_assert!(out.len() >= N * N);
 
@@ -384,7 +403,6 @@ fn inv_dct_n_into_sse41<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize,
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i32; 32 * 32];
 
     // Columns >= nx are zero on input; skip them. Stage 1 writes a
     // transposed scratch: tmp[input_column][stage1_row]. That lets stage 2
@@ -396,7 +414,7 @@ fn inv_dct_n_into_sse41<const N: usize>(coeff: &[i32], bit_depth: u8, nx: usize,
         let raw = idct_raw_s32x4::<N>(src);
         for m in (0..N).step_by(4) {
             let v = std::array::from_fn(|j| round_shift_clip_i16_s32x4(raw[m + j], add1, shift1));
-            tr_store_4x4_s32(&mut tmp, N, c, m, v);
+            tr_store_4x4_s32(tmp, N, c, m, v);
         }
     }
 
@@ -879,7 +897,7 @@ fn tr_store_4x4(
 #[inline(never)]
 #[target_feature(enable = "sse4.1")]
 fn inv_dct32_pruned_second_pass<const ACTIVE: usize>(
-    tmp: &[i16; 32 * 32],
+    tmp: &[i16],
     add: i32,
     shift: i32,
     out: &mut [i16],
@@ -902,12 +920,59 @@ fn inv_dct_n_into_sse41_16<const N: usize>(
     coded_groups: u64,
     out: &mut [i16],
 ) {
+    match N {
+        4 => inv_dct_n_into_sse41_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 16],
+            out,
+        ),
+        8 => inv_dct_n_into_sse41_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 64],
+            out,
+        ),
+        16 => inv_dct_n_into_sse41_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 256],
+            out,
+        ),
+        _ => inv_dct_n_into_sse41_16_scratch::<N>(
+            coeff,
+            bit_depth,
+            nx,
+            coded_groups,
+            &mut [0; 1024],
+            out,
+        ),
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn inv_dct_n_into_sse41_16_scratch<const N: usize>(
+    coeff: &[i16],
+    bit_depth: u8,
+    nx: usize,
+    coded_groups: u64,
+    tmp: &mut [i16],
+    out: &mut [i16],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(tmp.len() == N * N);
     let shift1 = 7i32;
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i16; 32 * 32];
 
     // Columns >= nx are zero on input; skip them (tmp stays zero there).
     let ncol = ((nx.min(N) + 3) & !3).max(4);
@@ -933,16 +998,16 @@ fn inv_dct_n_into_sse41_16<const N: usize>(
         };
         for m in (0..N).step_by(4) {
             let v = std::array::from_fn(|j| round_shift_s32x4(raw[m + j], add1, shift1));
-            tr_store_4x4(&mut tmp, N, c, m, v);
+            tr_store_4x4(tmp, N, c, m, v);
         }
     }
 
     if N == 32 && coded_groups != u64::MAX && nx <= 16 {
         // Even within the last SIMD strip, lanes past nx have zero input.
         match nx {
-            ..=4 => inv_dct32_pruned_second_pass::<4>(&tmp, add2, shift2, out),
-            5..=8 => inv_dct32_pruned_second_pass::<8>(&tmp, add2, shift2, out),
-            _ => inv_dct32_pruned_second_pass::<16>(&tmp, add2, shift2, out),
+            ..=4 => inv_dct32_pruned_second_pass::<4>(tmp, add2, shift2, out),
+            5..=8 => inv_dct32_pruned_second_pass::<8>(tmp, add2, shift2, out),
+            _ => inv_dct32_pruned_second_pass::<16>(tmp, add2, shift2, out),
         }
         return;
     }

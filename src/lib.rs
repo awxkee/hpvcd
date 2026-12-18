@@ -901,6 +901,7 @@ struct YuvGridCtx<'a> {
     exec: &'a exec::ExecContext,
     tiles: &'a [heif::HeifItem],
     fallback_hvcc: &'a [u8],
+    params: Option<&'a GridParams<'a>>,
     cols: usize,
     out_w: usize,
     out_h: usize,
@@ -917,25 +918,50 @@ struct YuvGridCtx<'a> {
     has_chroma: bool,
 }
 
+/// Sample type of a native YUV grid output. The decoder reconstructs every
+/// picture in `u16` planes; tiles are stored straight from those into the
+/// output, narrowing 8-bit content on the way.
 trait NativeGridSample: Copy + Default + Send {
-    fn select(planes: &yuv::NativeYuvPlanes) -> Option<&yuv::NativePlanes<Self>>;
+    /// Whether pictures of this bit depth are output in this sample type.
+    fn holds(bit_depth: BitDepth) -> bool;
+    fn from_decoded(sample: u16) -> Self;
+    /// Store decoded samples into `dst`; both slices have the same length.
+    fn store_decoded(dst: &mut [Self], src: &[u16]);
 }
 
 impl NativeGridSample for u8 {
-    fn select(planes: &yuv::NativeYuvPlanes) -> Option<&yuv::NativePlanes<Self>> {
-        match planes {
-            yuv::NativeYuvPlanes::U8(planes) => Some(planes),
-            yuv::NativeYuvPlanes::U16(_) => None,
+    #[inline]
+    fn holds(bit_depth: BitDepth) -> bool {
+        bit_depth == BitDepth::Eight
+    }
+
+    #[inline]
+    fn from_decoded(sample: u16) -> Self {
+        sample as u8
+    }
+
+    #[inline]
+    fn store_decoded(dst: &mut [Self], src: &[u16]) {
+        for (dst, &sample) in dst.iter_mut().zip(src) {
+            *dst = sample as u8;
         }
     }
 }
 
 impl NativeGridSample for u16 {
-    fn select(planes: &yuv::NativeYuvPlanes) -> Option<&yuv::NativePlanes<Self>> {
-        match planes {
-            yuv::NativeYuvPlanes::U8(_) => None,
-            yuv::NativeYuvPlanes::U16(planes) => Some(planes),
-        }
+    #[inline]
+    fn holds(bit_depth: BitDepth) -> bool {
+        bit_depth != BitDepth::Eight
+    }
+
+    #[inline]
+    fn from_decoded(sample: u16) -> Self {
+        sample
+    }
+
+    #[inline]
+    fn store_decoded(dst: &mut [Self], src: &[u16]) {
+        dst.copy_from_slice(src);
     }
 }
 
@@ -1048,14 +1074,15 @@ fn stitch_native_yuv_tile<T: NativeGridSample>(
     if hvcc.is_empty() {
         return Ok(());
     }
-    let Some((native, _)) =
-        optional_auxiliary(decode_hevc_item_native(sample, hvcc, ctx.exec, None))?
+    let Some((planes, _)) = optional_auxiliary(decode_grid_tile::<U16StillPicture>(
+        ctx.params, sample, hvcc, ctx.exec,
+    ))?
     else {
         return Ok(());
     };
-    let Some(planes) = T::select(&native) else {
+    if !T::holds(planes.bit_depth) {
         return Ok(());
-    };
+    }
     if planes.width == 0 || planes.height == 0 {
         return Ok(());
     }
@@ -1076,9 +1103,12 @@ fn stitch_native_yuv_tile<T: NativeGridSample>(
         let src_x = crop_left.min(available - 1);
         let exact = copy_w.min(available - src_x);
         let (copied, pad) = dst.split_at_mut(exact);
-        copied.copy_from_slice(&planes.y[src_base + src_x..src_base + src_x + exact]);
+        T::store_decoded(
+            copied,
+            &planes.y[src_base + src_x..src_base + src_x + exact],
+        );
         if !pad.is_empty() {
-            pad.fill(planes.y[src_base + src_x + exact - 1]);
+            pad.fill(T::from_decoded(planes.y[src_base + src_x + exact - 1]));
         }
     }
 
@@ -1109,15 +1139,21 @@ fn stitch_native_yuv_tile<T: NativeGridSample>(
         let exact = copy_w.min(available - src_x);
 
         let (copied, pad) = cb_dst[..copy_w].split_at_mut(exact);
-        copied.copy_from_slice(&planes.cb[src_base + src_x..src_base + src_x + exact]);
+        T::store_decoded(
+            copied,
+            &planes.cb[src_base + src_x..src_base + src_x + exact],
+        );
         if !pad.is_empty() {
-            pad.fill(planes.cb[src_base + src_x + exact - 1]);
+            pad.fill(T::from_decoded(planes.cb[src_base + src_x + exact - 1]));
         }
 
         let (copied, pad) = cr_dst[..copy_w].split_at_mut(exact);
-        copied.copy_from_slice(&planes.cr[src_base + src_x..src_base + src_x + exact]);
+        T::store_decoded(
+            copied,
+            &planes.cr[src_base + src_x..src_base + src_x + exact],
+        );
         if !pad.is_empty() {
-            pad.fill(planes.cr[src_base + src_x + exact - 1]);
+            pad.fill(T::from_decoded(planes.cr[src_base + src_x + exact - 1]));
         }
     }
     Ok(())
@@ -1205,7 +1241,8 @@ fn decode_native_grid_image(
     if hvcc.is_empty() {
         return Err(DecodeError::MissingBox("grid hvcC property"));
     }
-    let (sps, _) = config::parse_hvcc_full(hvcc)?;
+    let params = GridParams::parse(hvcc)?;
+    let sps = &params.sps;
     let chroma = sps.chroma;
     let bit_depth = match sps.bit_depth_luma {
         10 => BitDepth::Ten,
@@ -1232,6 +1269,7 @@ fn decode_native_grid_image(
         exec: decoder.exec(),
         tiles: &grid.tiles,
         fallback_hvcc: &fallback_hvcc,
+        params: Some(&params),
         cols,
         out_w,
         out_h,
@@ -1409,23 +1447,81 @@ impl StillPictureOutput for NativeStillPicture {
     }
 }
 
+/// The `hvcC` the tiles of a grid share, parsed once for the whole grid rather
+/// than once per tile.
+struct GridParams<'a> {
+    hvcc: &'a [u8],
+    sps: config::Sps,
+    pps: config::Pps,
+    /// `None` when the box is too short to carry the NAL length size; tiles
+    /// then take the per-item path, which reports that.
+    nal_length_size: Option<usize>,
+}
+
+impl<'a> GridParams<'a> {
+    fn parse(hvcc: &'a [u8]) -> Result<Self, DecodeError> {
+        let (sps, pps) = config::parse_hvcc_full(hvcc)?;
+        Ok(Self {
+            hvcc,
+            sps,
+            pps,
+            nal_length_size: hvcc_nal_length_size(hvcc).ok(),
+        })
+    }
+}
+
+/// Decode a grid tile whose `hvcC` is `hvcc`, reusing the grid's parsed
+/// parameter sets when the tile shares them. A tile with its own, different
+/// `hvcC` takes the per-item path.
+fn decode_grid_tile<O: StillPictureOutput>(
+    params: Option<&GridParams<'_>>,
+    sample: &[u8],
+    hvcc: &[u8],
+    exec: &exec::ExecContext,
+) -> Result<(O::Planes, Cicp), DecodeError> {
+    if let Some(params) = params
+        && let Some(nal_length_size) = params.nal_length_size
+        && hvcc == params.hvcc
+    {
+        return decode_hevc_item_with::<O>(
+            sample,
+            &params.sps,
+            &params.pps,
+            nal_length_size,
+            exec,
+            None,
+        );
+    }
+    decode_hevc_item_as::<O>(sample, hvcc, exec, None)
+}
+
 fn decode_hevc_item_as<O: StillPictureOutput>(
     sample: &[u8],
     hvcc: &[u8],
     exec: &exec::ExecContext,
     pool: Option<&threadpool::ThreadPool>,
 ) -> Result<(O::Planes, Cicp), DecodeError> {
-    use config::parse_hvcc_full;
+    let (sps, pps) = config::parse_hvcc_full(hvcc)?;
+    let nal_length_size = hvcc_nal_length_size(hvcc)?;
+    decode_hevc_item_with::<O>(sample, &sps, &pps, nal_length_size, exec, pool)
+}
+
+fn decode_hevc_item_with<O: StillPictureOutput>(
+    sample: &[u8],
+    sps: &config::Sps,
+    pps: &config::Pps,
+    nal_length_size: usize,
+    exec: &exec::ExecContext,
+    pool: Option<&threadpool::ThreadPool>,
+) -> Result<(O::Planes, Cicp), DecodeError> {
     use decode::{FullDecoder, SliceHeader, parse_slice_header_full};
 
-    struct StillSlice {
-        source: Vec<u8>,
-        rbsp: Vec<u8>,
+    struct StillSlice<'a> {
+        source: &'a [u8],
+        rbsp: std::borrow::Cow<'a, [u8]>,
+        offsets: bitreader::RbspOffsetMap,
         hdr: SliceHeader,
     }
-
-    let (sps, pps) = parse_hvcc_full(hvcc)?;
-    let nal_length_size = hvcc_nal_length_size(hvcc)?;
 
     let vui_color = Cicp {
         primaries: Primaries::from_u8(sps.color_primaries),
@@ -1450,20 +1546,24 @@ fn decode_hevc_item_as<O: StillPictureOutput>(
         let end = pos
             .checked_add(nlen)
             .ok_or_else(|| DecodeError::Bitstream("NAL payload offset overflows usize".into()))?;
-        let nal_bytes = sample
+        let source = sample
             .get(pos..end)
             .ok_or_else(|| DecodeError::Bitstream("truncated HEIF NAL payload".into()))?;
         pos = end;
 
-        let nal_type = (nal_bytes[0] >> 1) & 0x3f;
+        let nal_type = (source[0] >> 1) & 0x3f;
         if nal_type > 31 {
             continue;
         }
 
-        let source = nal_bytes.to_vec();
-        let rbsp = bitreader::unescape_rbsp(&source);
-        let hdr = parse_slice_header_full(&rbsp, &sps, &pps, nal_type)?;
-        slices.push(StillSlice { source, rbsp, hdr });
+        let (rbsp, offsets) = bitreader::unescape_rbsp_mapped(source);
+        let hdr = parse_slice_header_full(&rbsp, sps, pps, nal_type)?;
+        slices.push(StillSlice {
+            source,
+            rbsp,
+            offsets,
+            hdr,
+        });
     }
 
     let first = slices
@@ -1483,14 +1583,13 @@ fn decode_hevc_item_as<O: StillPictureOutput>(
         &first.hdr,
         exec.clone(),
     )?;
-    configure_still_inter_state(&mut decoder, &sps, &pps, &first.hdr)?;
+    configure_still_inter_state(&mut decoder, sps, pps, &first.hdr)?;
 
     let first_sub_starts: Vec<usize> = if first.hdr.entry_points.is_empty() {
         Vec::new()
     } else {
-        let offsets = bitreader::RbspOffsetMap::from_nal(&first.source);
         wpp::substream_starts_rbsp_rel(
-            &offsets,
+            &first.offsets,
             first.hdr.cabac_offset,
             &first.hdr.entry_points,
             first.rbsp.len(),
@@ -1502,18 +1601,14 @@ fn decode_hevc_item_as<O: StillPictureOutput>(
     // HEIF item decodes past that segment and then decodes later segments again.
     let ran_wavefront = if slices.len() == 1 && first.hdr.slice_type == inter::SLICE_I {
         match pool {
-            Some(p) => decoder.try_decode_wavefront(&first.rbsp, &first.source, &first.hdr, p)?,
+            Some(p) => decoder.try_decode_wavefront(&first.rbsp, first.source, &first.hdr, p)?,
             None => false,
         }
     } else {
         false
     };
     if !ran_wavefront {
-        let starts = if first_sub_starts.is_empty() {
-            None
-        } else {
-            Some((first_cabac, first_sub_starts.as_slice()))
-        };
+        let starts = (!first_sub_starts.is_empty()).then_some(first_sub_starts.as_slice());
         decoder.decode_slice_ctx(first.hdr.slice_segment_address, starts)?;
     }
 
@@ -1524,15 +1619,14 @@ fn decode_hevc_item_as<O: StillPictureOutput>(
             ));
         }
         if !segment.hdr.dependent_slice_segment {
-            configure_still_inter_state(&mut decoder, &sps, &pps, &segment.hdr)?;
+            configure_still_inter_state(&mut decoder, sps, pps, &segment.hdr)?;
         }
 
         let sub_starts: Vec<usize> = if segment.hdr.entry_points.is_empty() {
             Vec::new()
         } else {
-            let offsets = bitreader::RbspOffsetMap::from_nal(&segment.source);
             wpp::substream_starts_rbsp_rel(
-                &offsets,
+                &segment.offsets,
                 segment.hdr.cabac_offset,
                 &segment.hdr.entry_points,
                 segment.rbsp.len(),
@@ -1682,6 +1776,7 @@ struct GridCtx<'a> {
     exec: &'a exec::ExecContext,
     tiles: &'a [heif::HeifItem],
     fallback_hvcc: &'a [u8],
+    params: Option<&'a GridParams<'a>>,
     color_enc: &'a Cicp,
     cols: usize,
     out_w: usize,
@@ -1724,11 +1819,11 @@ fn stitch_grid_tile<T: Copy>(
     if hvcc.is_empty() {
         return Ok(());
     }
-    let Some((yuv, _)) = optional_auxiliary(decode_hevc_item(
+    let Some((yuv, _)) = optional_auxiliary(decode_grid_tile::<U16StillPicture>(
+        ctx.params,
         &ctx.file[start..end],
         hvcc,
         ctx.exec,
-        None,
     ))?
     else {
         return Ok(());
@@ -1807,23 +1902,23 @@ fn decode_grid(
         .map(|t| t.hvcc.clone())
         .unwrap_or_default();
 
+    // The tiles' shared parameter sets, parsed once for the whole grid.
+    let hvcc_ref: &[u8] = if !grid.tiles[0].hvcc.is_empty() {
+        &grid.tiles[0].hvcc
+    } else {
+        &fallback_hvcc
+    };
+    let params = GridParams::parse(hvcc_ref).ok();
+    let grid_sps = params.as_ref().map(|params| &params.sps);
+
     // Priority: (1) SPS conformance window, (2) ispe (sanity-checked),
     // (3) infer from grid layout.
     let (tile_w, tile_h) = {
-        let hvcc_ref = if !grid.tiles[0].hvcc.is_empty() {
-            &grid.tiles[0].hvcc
-        } else {
-            &fallback_hvcc
-        };
-        let from_sps = if !hvcc_ref.is_empty() {
-            config::parse_hvcc_full(hvcc_ref).ok().and_then(|(sps, _)| {
-                let w = sps.width.saturating_sub(sps.crop_left + sps.crop_right) as usize;
-                let h = sps.height.saturating_sub(sps.crop_top + sps.crop_bottom) as usize;
-                if w > 0 && h > 0 { Some((w, h)) } else { None }
-            })
-        } else {
-            None
-        };
+        let from_sps = grid_sps.and_then(|sps| {
+            let w = sps.width.saturating_sub(sps.crop_left + sps.crop_right) as usize;
+            let h = sps.height.saturating_sub(sps.crop_top + sps.crop_bottom) as usize;
+            if w > 0 && h > 0 { Some((w, h)) } else { None }
+        });
 
         from_sps
             .or_else(|| {
@@ -1857,59 +1952,29 @@ fn decode_grid(
     }
 
     let color_enc = {
-        let hvcc_ref = if !grid.tiles[0].hvcc.is_empty() {
-            &grid.tiles[0].hvcc
-        } else {
-            &fallback_hvcc
-        };
-        let vui_color = match config::parse_hvcc_full(hvcc_ref) {
-            Ok((sps, _)) => Cicp {
+        let vui_color = match grid_sps {
+            Some(sps) => Cicp {
                 primaries: Primaries::from_u8(sps.color_primaries),
                 transfer: TransferFunction::from_u8(sps.transfer_characteristics),
                 matrix: MatrixCoefficients::from_u8(sps.matrix_coefficients),
                 full_range: sps.video_full_range,
             },
-            Err(_) => Cicp::unspecified(),
+            None => Cicp::unspecified(),
         };
         rgb_color_encoding(vui_color, &heif_file.primary.color)
     };
 
-    let bit_depth = {
-        let hvcc_ref = if !grid.tiles[0].hvcc.is_empty() {
-            &grid.tiles[0].hvcc
-        } else {
-            &fallback_hvcc
-        };
-        config::parse_hvcc_full(hvcc_ref)
-            .ok()
-            .map(|(sps, _)| match sps.bit_depth_luma {
-                10 => BitDepth::Ten,
-                12 => BitDepth::Twelve,
-                _ => BitDepth::Eight,
-            })
-            .unwrap_or(BitDepth::Eight)
-    };
+    let bit_depth = grid_sps
+        .map(|sps| match sps.bit_depth_luma {
+            10 => BitDepth::Ten,
+            12 => BitDepth::Twelve,
+            _ => BitDepth::Eight,
+        })
+        .unwrap_or(BitDepth::Eight);
 
-    let is_mono = {
-        let hvcc_ref = if !grid.tiles[0].hvcc.is_empty() {
-            &grid.tiles[0].hvcc
-        } else {
-            &fallback_hvcc
-        };
-        config::parse_hvcc_full(hvcc_ref)
-            .ok()
-            .map(|(sps, _)| sps.chroma.is_monochrome())
-            .unwrap_or(false)
-    };
+    let is_mono = grid_sps.is_some_and(|sps| sps.chroma.is_monochrome());
 
-    let tile_crop = {
-        let hvcc_ref = if !grid.tiles[0].hvcc.is_empty() {
-            &grid.tiles[0].hvcc
-        } else {
-            &fallback_hvcc
-        };
-        visible_crop_from_hvcc(hvcc_ref)
-    };
+    let tile_crop = visible_crop_from_hvcc(hvcc_ref);
 
     let channels = if is_mono { 1 } else { 3 };
 
@@ -1920,6 +1985,7 @@ fn decode_grid(
         exec: decoder.exec(),
         tiles: &grid.tiles,
         fallback_hvcc: &fallback_hvcc,
+        params: params.as_ref(),
         color_enc: &color_enc,
         cols,
         out_w,

@@ -34,6 +34,6 @@ mod residual_full;
 pub(crate) use contexts::{ContextSet, IntraModeContexts, PaletteContexts};
 pub(crate) use engine::CabacDecoder;
 pub(crate) use residual_full::{
-    ResidualScanTables, RextResidual, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT, residual_coding,
-    resolve_residual_scan_tables,
+    CoeffScratch, ResidualScanTables, RextResidual, SCAN_DIAG, SCAN_HORIZ, SCAN_VERT,
+    residual_coding, resolve_residual_scan_tables,
 };

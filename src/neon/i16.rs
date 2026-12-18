@@ -363,7 +363,7 @@ fn tr_store_4x4(
 #[inline(never)]
 #[target_feature(enable = "neon")]
 fn inv_dct32_pruned_second_pass<const ACTIVE: usize>(
-    tmp: &[i16; 32 * 32],
+    tmp: &[i16],
     shift: int32x4_t,
     out: &mut [i16],
 ) {
@@ -385,9 +385,34 @@ fn inv_dct_n_into_neon_16<const N: usize>(
     coded_groups: u64,
     out: &mut [i16],
 ) {
+    // The intermediate block is sized to the transform, so a small transform
+    // does not zero a 32×32 scratch.
+    match N {
+        4 => inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 16], out),
+        8 => inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 64], out),
+        16 => {
+            inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 256], out)
+        }
+        _ => {
+            inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 1024], out)
+        }
+    }
+}
+
+/// `tmp` is the zeroed `N`×`N` intermediate block.
+#[inline]
+#[target_feature(enable = "neon")]
+fn inv_dct_n_scratch_neon_16<const N: usize>(
+    coeff: &[i16],
+    bit_depth: u8,
+    nx: usize,
+    coded_groups: u64,
+    tmp: &mut [i16],
+    out: &mut [i16],
+) {
     debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(tmp.len() == N * N);
     let shift2 = vdupq_n_s32(i32::from(bit_depth) - 20);
-    let mut tmp = [0i16; 32 * 32];
 
     // Columns >= nx are zero on input; skip them (tmp stays zero there).
     let ncol = ((nx.min(N) + 3) & !3).max(4);
@@ -413,16 +438,16 @@ fn inv_dct_n_into_neon_16<const N: usize>(
         };
         for m in (0..N).step_by(4) {
             let v = std::array::from_fn(|j| vqrshrn_n_s32::<7>(raw[m + j]));
-            tr_store_4x4(&mut tmp, N, c, m, v);
+            tr_store_4x4(tmp, N, c, m, v);
         }
     }
 
     if N == 32 && coded_groups != u64::MAX && ncol <= 16 {
         // The first pass left every transposed row after ncol at zero.
         match ncol {
-            4 => inv_dct32_pruned_second_pass::<4>(&tmp, shift2, out),
-            8 => inv_dct32_pruned_second_pass::<8>(&tmp, shift2, out),
-            _ => inv_dct32_pruned_second_pass::<16>(&tmp, shift2, out),
+            4 => inv_dct32_pruned_second_pass::<4>(tmp, shift2, out),
+            8 => inv_dct32_pruned_second_pass::<8>(tmp, shift2, out),
+            _ => inv_dct32_pruned_second_pass::<16>(tmp, shift2, out),
         }
         return;
     }

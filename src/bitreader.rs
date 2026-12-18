@@ -28,6 +28,7 @@
  */
 
 use crate::error::DecodeError;
+use std::borrow::Cow;
 
 pub(crate) struct BitReader<'a> {
     data: &'a [u8],
@@ -110,23 +111,67 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Index of the emulation-prevention byte (the `03`) of the first `00 00 03`
+/// pattern that starts at or after `from`.
+#[inline]
+fn next_emulation_byte(src: &[u8], from: usize) -> Option<usize> {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    loop {
+        // Every pattern starts with a zero byte: skip to the next one, eight
+        // bytes at a time. The lowest flagged byte is exactly the first zero.
+        while let Some(word) = src.get(i..).and_then(|rest| rest.first_chunk::<8>()) {
+            let word = u64::from_le_bytes(*word);
+            let zeros = word.wrapping_sub(LOW) & !word & HIGH;
+            if zeros != 0 {
+                i += (zeros.trailing_zeros() / 8) as usize;
+                break;
+            }
+            i += 8;
+        }
+        match src.get(i..)? {
+            [0, 0, 3, ..] => return Some(i + 2),
+            [_, _, _, ..] => i += 1,
+            _ => return None,
+        }
+    }
+}
+
 /// Remove HEVC emulation-prevention bytes from an RBSP byte sequence.
 /// The encoder inserts 0x03 after 0x00 0x00 whenever the next byte would be ≤ 0x03;
 /// the decoder must strip these (HEVC §B.2).
 pub(crate) fn unescape_rbsp(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len());
-    let mut i = 0usize;
-    while i < src.len() {
-        if i + 2 < src.len() && src[i] == 0x00 && src[i + 1] == 0x00 && src[i + 2] == 0x03 {
-            out.push(0x00);
-            out.push(0x00);
-            i += 3; // skip the 0x03 emulation-prevention byte
-        } else {
-            out.push(src[i]);
-            i += 1;
+    unescape_rbsp_mapped(src).0.into_owned()
+}
+
+/// [`unescape_rbsp`] and [`RbspOffsetMap::from_nal`] in one pass over the NAL.
+/// A NAL without emulation-prevention bytes is returned borrowed.
+pub(crate) fn unescape_rbsp_mapped(src: &[u8]) -> (Cow<'_, [u8]>, RbspOffsetMap) {
+    let mut skipped = Vec::new();
+    let mut out = Vec::new();
+    // `src[..copied]` has been unescaped into `out`.
+    let mut copied = 0usize;
+    // The `00 00 03` pattern cannot overlap itself, so resuming right after
+    // each match finds the same positions as inspecting every window.
+    while let Some(at) = next_emulation_byte(src, copied) {
+        if skipped.is_empty() {
+            out.reserve_exact(src.len() - 1);
         }
+        out.extend_from_slice(&src[copied..at]);
+        skipped.push((at, at - skipped.len()));
+        copied = at + 1;
     }
-    out
+    let offsets = RbspOffsetMap {
+        nal_len: src.len(),
+        skipped,
+    };
+    if copied == 0 {
+        (Cow::Borrowed(src), offsets)
+    } else {
+        out.extend_from_slice(&src[copied..]);
+        (Cow::Owned(out), offsets)
+    }
 }
 
 /// Like [`unescape_rbsp`], but also returns, for each RBSP (output) byte, the
@@ -163,13 +208,10 @@ pub(crate) struct RbspOffsetMap {
 impl RbspOffsetMap {
     pub(crate) fn from_nal(nal: &[u8]) -> Self {
         let mut skipped = Vec::new();
-        // The 00 00 03 pattern cannot overlap itself, so inspecting every
-        // window finds the same positions as advancing past each match.
-        for (start, bytes) in nal.windows(3).enumerate() {
-            if bytes == [0, 0, 3] {
-                let nal_offset = start + 2;
-                skipped.push((nal_offset, nal_offset - skipped.len()));
-            }
+        let mut from = 0usize;
+        while let Some(at) = next_emulation_byte(nal, from) {
+            skipped.push((at, at - skipped.len()));
+            from = at + 1;
         }
         Self {
             nal_len: nal.len(),
@@ -198,7 +240,9 @@ impl RbspOffsetMap {
 
 #[cfg(test)]
 mod tests {
-    use super::{BitReader, RbspOffsetMap, unescape_rbsp, unescape_rbsp_with_map};
+    use super::{
+        BitReader, RbspOffsetMap, unescape_rbsp, unescape_rbsp_mapped, unescape_rbsp_with_map,
+    };
 
     #[test]
     fn sparse_map_matches_dense_at_all_boundaries() {
@@ -224,6 +268,59 @@ mod tests {
                     "NAL {nal:?}"
                 );
             }
+        }
+    }
+
+    /// Byte-at-a-time reference for the word-at-a-time scanner.
+    fn reference_unescape(src: &[u8]) -> (Vec<u8>, Vec<(usize, usize)>) {
+        let (mut out, mut skipped) = (Vec::new(), Vec::new());
+        let mut i = 0usize;
+        while i < src.len() {
+            if src[i..].starts_with(&[0, 0, 3]) {
+                out.extend_from_slice(&[0, 0]);
+                skipped.push((i + 2, i + 2 - skipped.len()));
+                i += 3;
+            } else {
+                out.push(src[i]);
+                i += 1;
+            }
+        }
+        (out, skipped)
+    }
+
+    #[test]
+    fn fast_unescape_matches_reference() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..4000 {
+            // Few distinct byte values, so zero runs and escapes at every
+            // alignment and at both ends are common.
+            let len = (next() % 70) as usize;
+            let alphabet: &[u8] = if round % 2 == 0 {
+                &[0, 0, 0, 3, 1, 0x80]
+            } else {
+                &[0, 3, 0xFF, 0x7F, 0x81, 2, 4, 0xAA, 0x55, 1, 9, 0x10]
+            };
+            let nal: Vec<u8> = (0..len)
+                .map(|_| alphabet[(next() % alphabet.len() as u64) as usize])
+                .collect();
+            let (expected, skipped) = reference_unescape(&nal);
+
+            let (rbsp, offsets) = unescape_rbsp_mapped(&nal);
+            assert_eq!(&*rbsp, &expected[..], "NAL {nal:?}");
+            assert_eq!(offsets.skipped, skipped, "NAL {nal:?}");
+            assert_eq!(offsets.nal_len, nal.len());
+            assert_eq!(
+                matches!(rbsp, std::borrow::Cow::Borrowed(_)),
+                skipped.is_empty()
+            );
+            assert_eq!(unescape_rbsp(&nal), expected);
+            assert_eq!(RbspOffsetMap::from_nal(&nal).skipped, skipped);
         }
     }
 
