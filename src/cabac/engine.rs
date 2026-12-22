@@ -180,6 +180,11 @@ impl<'a> CabacDecoder<'a> {
         Ok(())
     }
 
+    /// The payload the engine currently holds.
+    pub(crate) fn payload(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Restart the engine at byte `offset` of the current payload, e.g. at the
     /// entry point of the next tile or CTB row. Equivalent to
     /// `reset_with(&payload[offset..])` without copying the payload.
@@ -194,13 +199,232 @@ impl<'a> CabacDecoder<'a> {
         Ok(())
     }
 
+    /// The engine on its own, to decode a stretch of bins with its state in
+    /// registers. The decoder does not move until [`resume`](Self::resume) is
+    /// given the position the detached engine reached.
+    #[inline(always)]
+    pub(crate) fn detach(&self) -> BinDecoder<'_> {
+        BinDecoder {
+            data: &self.data,
+            next: self.next,
+            range: self.range,
+            value: self.value,
+            bits_needed: self.bits_needed,
+        }
+    }
+
+    /// Go on from where an engine made by [`detach`](Self::detach) stands.
+    #[inline(always)]
+    pub(crate) fn resume(&mut self, at: BinPosition) {
+        self.next = at.next;
+        self.range = at.range;
+        self.value = at.value;
+        self.bits_needed = at.bits_needed;
+    }
+
+    /// Run `decode` on the detached engine and take up its position.
+    #[inline(always)]
+    fn bins<R>(&mut self, decode: impl FnOnce(&mut BinDecoder<'_>) -> R) -> R {
+        let mut bins = self.detach();
+        let result = decode(&mut bins);
+        let at = bins.position();
+        self.resume(at);
+        result
+    }
+
     /// Initialize the arithmetic engine at byte `next` (§9.3.2.5): the first 9
     /// bits become `ivlOffset`, the following 55 are read ahead.
     fn prime(&mut self) {
-        self.range = 510 << SHIFT;
-        self.value = self.fetch_u32() << 32;
-        self.value |= self.fetch_u32();
-        self.bits_needed = -32;
+        self.bins(|bins| {
+            bins.range = 510 << SHIFT;
+            bins.value = bins.fetch_u32() << 32;
+            bins.value |= bins.fetch_u32();
+            bins.bits_needed = -32;
+        });
+    }
+
+    /// Number of input bits the arithmetic engine has consumed, as the 9-bit
+    /// engine of the specification counts them (the read-ahead is not included).
+    #[inline]
+    fn bit_position(&self) -> usize {
+        (self.next * 8).saturating_sub((23 - self.bits_needed) as usize)
+    }
+
+    /// Decode one context-coded bin (HEVC §9.3.4.3.2 DecodeDecision).
+    #[inline(always)]
+    pub(crate) fn decode_bin(&mut self, ctx: &mut CtxModel) -> u8 {
+        self.bins(|bins| bins.decode_bin(ctx))
+    }
+
+    /// Decode one bypass bin (HEVC §9.3.4.3.4 DecodeBypass).
+    #[inline(always)]
+    pub(crate) fn decode_bypass(&mut self) -> u8 {
+        self.bins(|bins| bins.decode_bypass())
+    }
+
+    /// Decode `count` (≤ 32) consecutive bypass bins and return them MSB-first.
+    #[inline(always)]
+    pub(crate) fn decode_bypass_bits(&mut self, count: u32) -> u32 {
+        self.bins(|bins| bins.decode_bypass_bits(count))
+    }
+
+    #[cfg(test)]
+    fn decode_bypass_run(&mut self, n: u32) -> u32 {
+        self.bins(|bins| bins.decode_bypass_run(n))
+    }
+
+    #[cfg(test)]
+    fn decode_short_remaining(&mut self, rice: u32) -> Option<u32> {
+        self.bins(|bins| bins.decode_short_remaining(rice))
+    }
+
+    #[cfg(test)]
+    fn align_bypass(&mut self) {
+        self.bins(|bins| bins.align_bypass())
+    }
+
+    /// Decode terminate bin (end_of_slice / end_of_sub_stream / pcm_flag).
+    #[inline]
+    pub(crate) fn decode_terminate(&mut self) -> u8 {
+        // The floor only matters for corrupt input that keeps terminating
+        // without re-initializing; it keeps the range non-zero.
+        self.range = self.range.wrapping_sub(2 << SHIFT).max(2 << SHIFT);
+        if self.value >= self.range {
+            1
+        } else {
+            self.bins(|bins| {
+                let shift = bins.range.leading_zeros();
+                bins.range <<= shift & 63;
+                bins.value <<= shift & 63;
+                bins.bits_needed += shift as i32;
+                bins.refill();
+            });
+            0
+        }
+    }
+
+    /// Byte-align: drop the read-ahead so the next read starts on the byte
+    /// boundary at or after the engine's consumed position (WPP, PCM). After a
+    /// terminating bin that position already includes the stop bit.
+    pub(crate) fn byte_align(&mut self) {
+        let byte = self.bit_position().div_ceil(8).min(self.data.len());
+        self.next = byte;
+        self.value = 0;
+        self.bits_needed = 23;
+        self.raw_bit_pos = byte * 8;
+    }
+
+    /// Re-prime the engine from the current byte-aligned position (WPP row start).
+    pub(crate) fn reinit_engine(&mut self) {
+        self.byte_align();
+        self.prime();
+    }
+
+    /// Re-prime CABAC after byte-aligned PCM samples, starting at the byte
+    /// boundary at or after the last raw bit read.
+    pub(crate) fn reinit_after_pcm(&mut self) {
+        self.next = self.raw_bit_pos.div_ceil(8).min(self.data.len());
+        self.prime();
+    }
+
+    /// Read `n` (≤ 32) raw bits from the stream, MSB-first. Used for PCM sample
+    /// data (§7.3.8.5 / §9.3.1), which is coded as fixed-length uncompressed bits
+    /// between [`byte_align`](Self::byte_align) and
+    /// [`reinit_after_pcm`](Self::reinit_after_pcm).
+    pub(crate) fn read_pcm_bits(&mut self, n: u32) -> u32 {
+        debug_assert!(n <= 32);
+        if n == 0 {
+            return 0;
+        }
+        let mut bytes = [0xffu8; 8];
+        if let Some(rest) = self.data.get(self.raw_bit_pos / 8..) {
+            let len = rest.len().min(8);
+            bytes[..len].copy_from_slice(&rest[..len]);
+        }
+        let word = u64::from_be_bytes(bytes) << (self.raw_bit_pos % 8);
+        self.raw_bit_pos += n as usize;
+        (word >> (64 - n)) as u32
+    }
+}
+
+/// Where a [`BinDecoder`] stands: what [`CabacDecoder::resume`] takes back.
+#[derive(Clone, Copy)]
+pub(crate) struct BinPosition {
+    next: usize,
+    range: u64,
+    value: u64,
+    bits_needed: i32,
+}
+
+/// The arithmetic engine of a [`CabacDecoder`], detached from it: the same
+/// registers over the borrowed payload, small and `Copy`.
+///
+/// A function that decodes many bins through `&mut CabacDecoder` loads and
+/// stores the registers around every bin, because the decoder lives behind a
+/// reference that its out-of-line calls may read. A detached engine is a
+/// local of that function and stays in registers, provided nothing outside
+/// the function is handed a reference to it: an out-of-line helper takes it
+/// by value and returns it.
+#[derive(Clone, Copy)]
+pub(crate) struct BinDecoder<'a> {
+    data: &'a [u8],
+    /// Index of the next byte of `data` to fetch into `value`.
+    next: usize,
+    /// `ivlCurrRange << SHIFT`.
+    range: u64,
+    /// `ivlOffset << SHIFT`, plus the bits read ahead.
+    value: u64,
+    /// 23 minus the number of bits read ahead.
+    bits_needed: i32,
+}
+
+/// The 32 input bits at byte `next` when fewer than four bytes are left:
+/// padded with ones past the end of the input.
+#[cold]
+#[inline(never)]
+fn fetch_tail(data: &[u8], next: usize) -> u32 {
+    let mut bytes = [0xffu8; 4];
+    if let Some(rest) = data.get(next..) {
+        let n = rest.len().min(4);
+        bytes[..n].copy_from_slice(&rest[..n]);
+    }
+    u32::from_be_bytes(bytes)
+}
+
+/// A context taken out of its set for a run of bins that all use it, with
+/// its [`DECISION_TABLE`] entry. See [`BinDecoder::decode_run_bin`].
+#[derive(Clone, Copy)]
+pub(crate) struct ContextRun {
+    state: u8,
+    entry: u64,
+}
+
+impl ContextRun {
+    #[inline(always)]
+    pub(crate) fn of(ctx: CtxModel) -> Self {
+        debug_assert!(ctx.state < 128);
+        ContextRun {
+            state: ctx.state,
+            entry: DECISION_TABLE[usize::from(ctx.state)],
+        }
+    }
+
+    /// The context as the run left it, to put back in its set.
+    #[inline(always)]
+    pub(crate) fn model(self) -> CtxModel {
+        CtxModel { state: self.state }
+    }
+}
+
+impl BinDecoder<'_> {
+    #[inline(always)]
+    pub(crate) fn position(&self) -> BinPosition {
+        BinPosition {
+            next: self.next,
+            range: self.range,
+            value: self.value,
+            bits_needed: self.bits_needed,
+        }
     }
 
     /// Next 32 input bits, MSB-first, padded with ones past the end of input.
@@ -212,22 +436,10 @@ impl<'a> CabacDecoder<'a> {
             .and_then(|rest| rest.first_chunk::<4>())
         {
             Some(bytes) => u32::from_be_bytes(*bytes),
-            None => self.fetch_tail(),
+            None => fetch_tail(self.data, self.next),
         };
         self.next += 4;
         u64::from(word)
-    }
-
-    /// [`fetch_u32`](Self::fetch_u32) within the last three bytes or past the end.
-    #[cold]
-    #[inline(never)]
-    fn fetch_tail(&self) -> u32 {
-        let mut bytes = [0xffu8; 4];
-        if let Some(rest) = self.data.get(self.next..) {
-            let n = rest.len().min(4);
-            bytes[..n].copy_from_slice(&rest[..n]);
-        }
-        u32::from_be_bytes(bytes)
     }
 
     /// Top up the read-ahead once fewer than 24 bits are left. Every operation
@@ -238,13 +450,6 @@ impl<'a> CabacDecoder<'a> {
             self.value |= self.fetch_u32() << (self.bits_needed & 31);
             self.bits_needed -= 32;
         }
-    }
-
-    /// Number of input bits the arithmetic engine has consumed, as the 9-bit
-    /// engine of the specification counts them (the read-ahead is not included).
-    #[inline]
-    fn bit_position(&self) -> usize {
-        (self.next * 8).saturating_sub((23 - self.bits_needed) as usize)
     }
 
     /// Decode one context-coded bin (HEVC §9.3.4.3.2 DecodeDecision).
@@ -265,14 +470,46 @@ impl<'a> CabacDecoder<'a> {
         let range = select_unpredictable(is_mps, range, lps);
         ctx.state = (entry >> select_unpredictable(is_mps, 32u32, 40u32)) as u8;
         let bin = ((packed_state >> 6) & 1) ^ u8::from(!is_mps);
-        // Renormalize: no shift or one bit after the most probable symbol, up
-        // to seven after the least probable one.
+        self.renormalize(range, value);
+        bin
+    }
+
+    /// [`decode_bin`](Self::decode_bin) for a bin of a run that shares one
+    /// context, held in `run`.
+    ///
+    /// Through `decode_bin` the next bin of such a run waits for this one's
+    /// context byte to be stored and read back, then for the table load that
+    /// byte indexes. Here the context stays in a register, and the table
+    /// entries of both states it can move to are loaded before the bin is
+    /// known, so only a selection is left between two bins.
+    #[inline(always)]
+    pub(crate) fn decode_run_bin(&mut self, run: &mut ContextRun) -> u8 {
+        let entry = run.entry;
+        let next_mps = (entry >> 32) as u8;
+        let next_lps = (entry >> 40) as u8;
+        let entry_mps = DECISION_TABLE[usize::from(next_mps)];
+        let entry_lps = DECISION_TABLE[usize::from(next_lps)];
+        let lps = u64::from((entry >> ((self.range >> (SHIFT + 3)) & 24)) as u8) << SHIFT;
+        let range = self.range.wrapping_sub(lps);
+        let (below, is_mps) = self.value.overflowing_sub(range);
+        let value = select_unpredictable(is_mps, self.value, below);
+        let range = select_unpredictable(is_mps, range, lps);
+        let bin = ((run.state >> 6) & 1) ^ u8::from(!is_mps);
+        run.state = select_unpredictable(is_mps, next_mps, next_lps);
+        run.entry = select_unpredictable(is_mps, entry_mps, entry_lps);
+        self.renormalize(range, value);
+        bin
+    }
+
+    /// Renormalize after a context-coded bin: no shift or one bit after the
+    /// most probable symbol, up to seven after the least probable one.
+    #[inline(always)]
+    fn renormalize(&mut self, range: u64, value: u64) {
         let shift = range.leading_zeros();
         self.range = range << (shift & 63);
         self.value = value << (shift & 63);
         self.bits_needed += shift as i32;
         self.refill();
-        bin
     }
 
     /// Align the arithmetic engine before coefficient bypass syntax when
@@ -365,67 +602,6 @@ impl<'a> CabacDecoder<'a> {
             (1 << escape) + 2
         };
         Some((base << rice) + suffix)
-    }
-
-    /// Decode terminate bin (end_of_slice / end_of_sub_stream / pcm_flag).
-    #[inline]
-    pub(crate) fn decode_terminate(&mut self) -> u8 {
-        // The floor only matters for corrupt input that keeps terminating
-        // without re-initializing; it keeps the range non-zero.
-        self.range = self.range.wrapping_sub(2 << SHIFT).max(2 << SHIFT);
-        if self.value >= self.range {
-            1
-        } else {
-            let shift = self.range.leading_zeros();
-            self.range <<= shift & 63;
-            self.value <<= shift & 63;
-            self.bits_needed += shift as i32;
-            self.refill();
-            0
-        }
-    }
-
-    /// Byte-align: drop the read-ahead so the next read starts on the byte
-    /// boundary at or after the engine's consumed position (WPP, PCM). After a
-    /// terminating bin that position already includes the stop bit.
-    pub(crate) fn byte_align(&mut self) {
-        let byte = self.bit_position().div_ceil(8).min(self.data.len());
-        self.next = byte;
-        self.value = 0;
-        self.bits_needed = 23;
-        self.raw_bit_pos = byte * 8;
-    }
-
-    /// Re-prime the engine from the current byte-aligned position (WPP row start).
-    pub(crate) fn reinit_engine(&mut self) {
-        self.byte_align();
-        self.prime();
-    }
-
-    /// Re-prime CABAC after byte-aligned PCM samples, starting at the byte
-    /// boundary at or after the last raw bit read.
-    pub(crate) fn reinit_after_pcm(&mut self) {
-        self.next = self.raw_bit_pos.div_ceil(8).min(self.data.len());
-        self.prime();
-    }
-
-    /// Read `n` (≤ 32) raw bits from the stream, MSB-first. Used for PCM sample
-    /// data (§7.3.8.5 / §9.3.1), which is coded as fixed-length uncompressed bits
-    /// between [`byte_align`](Self::byte_align) and
-    /// [`reinit_after_pcm`](Self::reinit_after_pcm).
-    pub(crate) fn read_pcm_bits(&mut self, n: u32) -> u32 {
-        debug_assert!(n <= 32);
-        if n == 0 {
-            return 0;
-        }
-        let mut bytes = [0xffu8; 8];
-        if let Some(rest) = self.data.get(self.raw_bit_pos / 8..) {
-            let len = rest.len().min(8);
-            bytes[..len].copy_from_slice(&rest[..len]);
-        }
-        let word = u64::from_be_bytes(bytes) << (self.raw_bit_pos % 8);
-        self.raw_bit_pos += n as usize;
-        (word >> (64 - n)) as u32
     }
 }
 
@@ -691,6 +867,77 @@ mod tests {
     }
 
     /// Codes too long for one peek must be refused without consuming anything.
+    #[test]
+    fn detached_bins_and_context_runs_match_reference() {
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for round in 0..2000 {
+            let len = 2 + rng.below(if round % 4 == 0 { 8 } else { 96 }) as usize;
+            let mut data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            match round % 5 {
+                0 => data.iter_mut().for_each(|b| *b |= rng.next() as u8),
+                1 => data.iter_mut().for_each(|b| *b &= rng.next() as u8),
+                _ => {}
+            }
+            data[0] &= 0x7f;
+
+            let mut dec = CabacDecoder::new_borrowed(&data).unwrap();
+            let mut reference = Reference::new(&data);
+            let mut contexts: Vec<CtxModel> = (0..8)
+                .map(|_| CtxModel::new(rng.below(63) as u8, rng.below(2) as u8))
+                .collect();
+            let mut ref_contexts = contexts.clone();
+
+            for stretch in 0..40 {
+                // Several operations on the detached engine, then the decoder
+                // takes up where it stands.
+                let mut bins = dec.detach();
+                for _ in 0..1 + rng.below(6) {
+                    let i = rng.below(8) as usize;
+                    match rng.below(8) {
+                        0..=3 => {
+                            // A run of one context, held outside its set.
+                            let mut run = ContextRun::of(contexts[i]);
+                            for _ in 0..1 + rng.below(15) {
+                                assert_eq!(
+                                    bins.decode_run_bin(&mut run),
+                                    reference.decode_bin(&mut ref_contexts[i]),
+                                    "round {round} stretch {stretch}"
+                                );
+                                assert_eq!(run.model().state, ref_contexts[i].state);
+                            }
+                            contexts[i] = run.model();
+                        }
+                        4 => {
+                            assert_eq!(
+                                bins.decode_bin(&mut contexts[i]),
+                                reference.decode_bin(&mut ref_contexts[i])
+                            );
+                            assert_eq!(contexts[i].state, ref_contexts[i].state);
+                        }
+                        5 => {
+                            let n = rng.below(PEEK + 1);
+                            assert_eq!(bins.decode_bypass_run(n), reference.decode_bypass_bits(n));
+                        }
+                        6 => {
+                            let rice = rng.below(6);
+                            if let Some(value) = bins.decode_short_remaining(rice) {
+                                assert_eq!(value, reference.decode_remaining(rice));
+                            }
+                        }
+                        _ => assert_eq!(bins.decode_bypass(), reference.decode_bypass()),
+                    }
+                }
+                let at = bins.position();
+                // Until then the decoder has not moved.
+                dec.resume(at);
+                assert_same_state(&dec, &reference, "resume");
+                // And it goes on from there as if it had decoded the bins itself.
+                assert_eq!(dec.decode_bypass(), reference.decode_bypass());
+                assert_same_state(&dec, &reference, "after resume");
+            }
+        }
+    }
+
     #[test]
     fn short_remaining_refuses_long_codes() {
         let mut rng = XorShift(0x0bad_cafe_dead_beef);

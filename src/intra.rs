@@ -134,16 +134,30 @@ pub(crate) fn filter_refs_into<'a>(
     let corner = above[0] as i32;
     fa_out[0] = ((left[1] as i32 + 2 * corner + above[1] as i32 + 2) >> 2) as u16;
     fl_out[0] = fa_out[0];
-    for ((i, fa), fl) in (1..2 * n)
-        .zip(fa_out[1..2 * n].iter_mut())
-        .zip(fl_out[1..2 * n].iter_mut())
-    {
-        *fa = ((above[i - 1] as i32 + 2 * above[i] as i32 + above[i + 1] as i32 + 2) >> 2) as u16;
-        *fl = ((left[i - 1] as i32 + 2 * left[i] as i32 + left[i + 1] as i32 + 2) >> 2) as u16;
-    }
+    smooth_inner_refs(above, fa_out);
+    smooth_inner_refs(left, fl_out);
     fa_out[2 * n] = above[2 * n];
     fl_out[2 * n] = left[2 * n];
     (fa_out, fl_out)
+}
+
+/// The [1 2 1] reference filter (§8.4.4.2.3) for every sample that has two
+/// neighbors on its edge: `dst[i]` for `1 <= i < len - 1`. The ends are left
+/// to the caller.
+///
+/// Three shifted views of the edge instead of indexed neighbors, so the loop
+/// carries no bounds checks and compiles to vector code.
+#[inline]
+fn smooth_inner_refs(src: &[u16], dst: &mut [u16]) {
+    let Some(inner) = src.len().checked_sub(2) else {
+        return;
+    };
+    let before = &src[..inner];
+    let centre = &src[1..=inner];
+    let after = &src[2..];
+    for (((out, &a), &b), &c) in dst[1..=inner].iter_mut().zip(before).zip(centre).zip(after) {
+        *out = ((u32::from(a) + 2 * u32::from(b) + u32::from(c) + 2) >> 2) as u16;
+    }
 }
 
 pub(crate) type PredictFn = fn(u8, &[u16], &[u16], usize, bool, u8, &mut [u16], &mut [i32]);
@@ -324,6 +338,43 @@ mod tests {
 
         assert_eq!(filtered_above, above.as_slice());
         assert_eq!(filtered_left, left.as_slice());
+    }
+
+    /// The vectorized [1 2 1] filter equals the indexed definition for every
+    /// block size and for samples up to the full 16-bit range.
+    #[test]
+    fn reference_smoothing_matches_indexed_definition() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..2000 {
+            let n = 8usize << (round % 3);
+            let mask = [0xffu64, 0x3ff, 0xfff, 0xffff][(next() % 4) as usize];
+            let above: Vec<u16> = (0..=2 * n).map(|_| (next() & mask) as u16).collect();
+            let mut left: Vec<u16> = (0..=2 * n).map(|_| (next() & mask) as u16).collect();
+            // Both edges start at the shared corner sample.
+            left[0] = above[0];
+            let smooth = |edge: &[u16], other: &[u16]| -> Vec<u16> {
+                let mut out = edge.to_vec();
+                out[0] = ((other[1] as u32 + 2 * edge[0] as u32 + edge[1] as u32 + 2) >> 2) as u16;
+                for i in 1..2 * n {
+                    out[i] = ((edge[i - 1] as u32 + 2 * edge[i] as u32 + edge[i + 1] as u32 + 2)
+                        >> 2) as u16;
+                }
+                out
+            };
+            let mut fa = vec![0xaaaa; 2 * n + 1];
+            let mut fl = vec![0xaaaa; 2 * n + 1];
+            // No strong filter, so every size takes the [1 2 1] path.
+            let (got_above, got_left) =
+                filter_refs_into(&above, &left, n, PLANAR, true, false, 8, &mut fa, &mut fl);
+            assert_eq!(got_above, smooth(&above, &left), "above, round {round}");
+            assert_eq!(got_left, smooth(&left, &above), "left, round {round}");
+        }
     }
 
     #[test]

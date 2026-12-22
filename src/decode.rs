@@ -36,10 +36,17 @@ use crate::fast_divide::FastDivU32;
 use crate::fmt::BitDepth;
 use crate::inter::{MotionInfo, RefFramePlanes};
 use crate::intra;
+use crate::plane::{BlockMut, Plane};
 use crate::transform;
 use crate::yuv::YuvPlanes;
-use std::ops::DerefMut;
 use std::sync::Arc;
+
+mod parallel_slices;
+mod parallel_tiles;
+mod segment_wavefront;
+mod split;
+
+pub(crate) use parallel_slices::{SliceSegment, may_decode_segments_in_parallel};
 
 const MODE_PLANAR: u8 = 0;
 const MODE_DC: u8 = 1;
@@ -178,6 +185,12 @@ pub(crate) struct FullDecoder<'cab> {
     slice_idx: crate::plane::Plane<u16>,
     /// Current slice index being decoded (incremented per independent segment).
     cur_slice_idx: u16,
+    /// While the slices of the picture are decoded in parallel: the CTBs of
+    /// the slice this decoder is on, as a range of tile-scan addresses. Its
+    /// decoding stops at the end of the range, and a block is in the current
+    /// slice if its CTB is in the range; the owner map is not consulted then,
+    /// as the decoders of other slices are writing it.
+    own_ctbs: Option<(usize, usize)>,
     /// slice_loop_filter_across_slices_enabled_flag per slice index. Index 0 is
     /// unused (slice indices start at 1); grows as slices are decoded so a
     /// boundary can consult the flag of the slice that owns it (§8.7.1).
@@ -243,7 +256,7 @@ pub(crate) struct FullDecoder<'cab> {
 
     /// Resolved in-picture tile geometry (§6.5.1). `None` when the PPS does not
     /// enable tiles (plain raster scan, single implicit tile).
-    tiles: Option<crate::tiles::TileGrid>,
+    tiles: Option<Arc<crate::tiles::TileGrid>>,
 
     // Slice-level chroma QP offsets, added to the PPS offsets during chroma QP
     // derivation (§8.6.1).
@@ -262,20 +275,16 @@ pub(crate) struct FullDecoder<'cab> {
 
     sign_hiding: bool,
 
-    // WPP context snapshots
-    wpp_ctx_snap: Vec<Option<ContextSet>>,
-    wpp_ictx_snap: Vec<Option<IntraModeContexts>>,
-    /// WPP palette-predictor snapshot per CTB row (§9.3.2.3): the row below
-    /// inherits the predictor as it stood after the 2nd CTB of the row above.
-    wpp_palette_snap: Vec<Option<crate::palette::PalettePredictor>>,
-    /// WPP palette CABAC context snapshot per CTB row (§9.3.2): palette contexts
-    /// must sync across WPP rows like the ordinary/intra context sets.
-    wpp_pctx_snap: Vec<Option<crate::cabac::PaletteContexts>>,
+    /// The WPP entropy state of the last CTB row this decoder saved one for.
+    /// A row starts from the state of the row just above it and a decoder
+    /// takes its rows in order, so one is all that is ever looked up.
+    wpp_snap: Option<WppSnapshot>,
 
-    /// TileId of the CTB currently being decoded (0 when tiles are disabled).
-    /// Used to reject intra reference neighbors that lie in a different tile
-    /// (§6.4.1: a neighbor in a different tile is unavailable).
-    cur_tile_id: usize,
+    /// Luma samples of the tile that holds the CTB currently being decoded
+    /// (everything when tiles are disabled). Used to reject neighbors that lie
+    /// in a different tile (§6.4.1: a neighbor in a different tile is
+    /// unavailable).
+    cur_tile: crate::tiles::TileArea,
 
     /// Pre-allocated scratch memory reused every TU to avoid per-block
     /// heap allocations on the hot path (~4–6 allocs per TU eliminated).
@@ -293,6 +302,14 @@ pub(crate) struct FullDecoder<'cab> {
     res_scratch16: Box<[i16; 1024]>,
     /// Parsed residual levels scratch (max 32×32), reused across TUs.
     coeff_scratch: crate::cabac::CoeffScratch,
+    /// Set while this decoder only parses and another one reconstructs what
+    /// it records (see [`split`]).
+    deferred: Option<Box<split::Deferred>>,
+    /// What the slice segments of this picture reconstructed on a second
+    /// thread hand on to the next such segment. Anything that writes the
+    /// `decoded` or `slice_idx` maps other than this decoder's CTB decoding
+    /// must call [`Self::split_maps_outdated`].
+    split_retained: Option<Box<split::Retained>>,
     /// Persistent deblocking schedules and PCM/TQB snapshots. Capacity is
     /// reserved with the decoder worker so filtering never enters the allocator.
     deblock_scratch: crate::deblock::DeblockScratch,
@@ -450,7 +467,7 @@ impl FullDecoder<'static> {
         let ictx = IntraModeContexts::init(init_type, slice_qp.clamp(0, 51) as u8);
         let ctb_cols = w.div_ceil(ctb);
         let ctb_rows = h.div_ceil(ctb);
-        let tiles = crate::tiles::TileGrid::from_pps(&pps, ctb_cols, ctb_rows);
+        let tiles = crate::tiles::TileGrid::from_pps(&pps, ctb_cols, ctb_rows).map(Arc::new);
         let log2_qg = sps.log2_ctb.saturating_sub(pps.diff_cu_qp_delta_depth);
         let log2_chroma_qp_offset = sps
             .log2_ctb
@@ -519,6 +536,7 @@ impl FullDecoder<'static> {
                 try_vec![0u16; grid_w * grid_h, "slice ownership map"],
             ),
             cur_slice_idx: 1,
+            own_ctbs: None,
             // Index 0 unused; index 1 is the first (independent) slice.
             slice_lf_across: vec![
                 hdr.slice_loop_filter_across_slices,
@@ -581,10 +599,7 @@ impl FullDecoder<'static> {
             beta_offset_div2: hdr.beta_offset_div2,
             tc_offset_div2: hdr.tc_offset_div2,
             sign_hiding: pps.sign_data_hiding_enabled,
-            wpp_ctx_snap: vec![None; ctb_rows],
-            wpp_ictx_snap: vec![None; ctb_rows],
-            wpp_palette_snap: vec![None; ctb_rows],
-            wpp_pctx_snap: vec![None; ctb_rows],
+            wpp_snap: None,
             scratch: intra::IntraScratch::new(),
             deq_scratch: box_array(0),
             res_scratch: box_array(0),
@@ -592,6 +607,8 @@ impl FullDecoder<'static> {
             deq_scratch16: box_array(0),
             res_scratch16: box_array(0),
             coeff_scratch: crate::cabac::CoeffScratch::new(box_array(0)),
+            deferred: None,
+            split_retained: None,
             deblock_scratch: crate::deblock::DeblockScratch::new(
                 w * h,
                 cw * ch,
@@ -599,7 +616,7 @@ impl FullDecoder<'static> {
                 log2_ctb,
                 sub_h,
             ),
-            cur_tile_id: 0,
+            cur_tile: crate::tiles::TileArea::WHOLE_PICTURE,
             strong_smoothing: true,
             slice_type: hdr.slice_type,
             may_have_inter: hdr.slice_type != crate::inter::SLICE_I,
@@ -677,12 +694,45 @@ fn inter_motion_differs(p: &MotionInfo, q: &MotionInfo) -> bool {
     }
 }
 
+/// The entropy state a CTB row leaves for the row below it under WPP: the
+/// context models and the palette predictor as they stood after the second CTB
+/// of `row`.
+struct WppSnapshot {
+    row: usize,
+    ctx: ContextSet,
+    ictx: IntraModeContexts,
+    palette: crate::palette::PalettePredictor,
+    pctx: crate::cabac::PaletteContexts,
+}
+
+/// The cells that a pixel-aligned rectangle covers on a 4×4 metadata map of
+/// `grid_w`×`grid_h` cells, as one index range for each row of the map.
+fn grid_rect_rows(
+    grid_w: usize,
+    grid_h: usize,
+    x0: usize,
+    y0: usize,
+    width: usize,
+    height: usize,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut gx0 = (x0 / 4).min(grid_w);
+    let gy0 = (y0 / 4).min(grid_h);
+    let gx1 = x0.saturating_add(width).div_ceil(4).min(grid_w);
+    let mut gy1 = y0.saturating_add(height).div_ceil(4).min(grid_h);
+    if width == 0 || height == 0 || gx0 >= gx1 {
+        (gx0, gy1) = (gx1, gy0);
+    }
+    (gy0..gy1).map(move |gy| gy * grid_w + gx0..gy * grid_w + gx1)
+}
+
 /// Fill a pixel-aligned rectangle on one of the decoder's 4×4 metadata maps.
 /// Callers use disjoint CU/PU/TU rectangles, allowing each row to become one
 /// bounds check plus `slice::fill` instead of one checked lookup per cell.
+/// Only the cells of the rectangle are borrowed: the rest of a row may belong
+/// to blocks another thread is decoding.
 #[allow(clippy::too_many_arguments)]
 fn fill_grid_rect<T: Copy>(
-    map: &mut [T],
+    map: &mut Plane<T>,
     grid_w: usize,
     grid_h: usize,
     x0: usize,
@@ -691,20 +741,9 @@ fn fill_grid_rect<T: Copy>(
     height: usize,
     value: T,
 ) {
-    if grid_w == 0 || grid_h == 0 || width == 0 || height == 0 {
-        return;
-    }
-    let gx0 = (x0 / 4).min(grid_w);
-    let gy0 = (y0 / 4).min(grid_h);
-    let gx1 = x0.saturating_add(width).div_ceil(4).min(grid_w);
-    let gy1 = y0.saturating_add(height).div_ceil(4).min(grid_h);
-    if gx0 >= gx1 || gy0 >= gy1 {
-        return;
-    }
-    for gy in gy0..gy1 {
-        let row0 = gy * grid_w;
-        if let Some(row) = map.get_mut(row0..row0 + grid_w) {
-            row[gx0..gx1].fill(value);
+    for cells in grid_rect_rows(grid_w, grid_h, x0, y0, width, height) {
+        if cells.end <= map.len() {
+            map[cells].fill(value);
         }
     }
 }
@@ -714,7 +753,7 @@ fn fill_grid_rect<T: Copy>(
 /// CU/PU bookkeeping and therefore accepts any 4-sample-aligned rectangle.
 #[allow(clippy::too_many_arguments)]
 fn fill_slice_owner_rect(
-    owners: &mut [u16],
+    owners: &mut Plane<u16>,
     grid_w: usize,
     grid_h: usize,
     x0: usize,
@@ -744,119 +783,129 @@ impl<'cab> FullDecoder<'cab> {
         cabac: &[u8],
         hdr: &SliceHeader,
         sub_starts: &[usize],
+        pool: Option<&crate::threadpool::ThreadPool>,
     ) -> Result<(), DecodeError> {
         self.cab.reset_with(cabac)?;
         if !hdr.dependent_slice_segment {
             // Independent segment: reset entropy contexts and every piece of
             // slice-owned state. Dependent segments intentionally retain these
-            // values from their parent independent segment.
-            self.slice_type = hdr.slice_type;
-            if hdr.slice_type != crate::inter::SLICE_I {
-                self.may_have_inter = true;
-                self.ensure_motion()?;
-            }
-            self.cabac_init = hdr.cabac_init;
-            self.pred_weights = hdr.pred_weights.clone();
-            self.mvd_l1_zero = hdr.mvd_l1_zero;
-            self.temporal_mvp = hdr.temporal_mvp;
-            self.max_num_merge_cand = hdr.max_num_merge_cand.clamp(1, 5);
-            self.use_integer_mv = hdr.use_integer_mv;
-            self.collocated_from_l0 = hdr.collocated_from_l0;
-            self.collocated_ref_idx = hdr.collocated_ref_idx;
-            self.last_pu_merge = false;
-            self.cur_cu_inter = false;
-
+            // values from their parent independent segment; only the QP
+            // predictor resets at the segment's first quantization group
+            // (handled by the QG logic).
+            //
             // The single-slice fast path avoids writing owner 1 into every 4x4
             // cell. Once a second independent slice appears, promote already
             // decoded cells before assigning owner 2 so all per-slice tables
             // use the same non-zero indexing convention.
             if self.cur_slice_idx == 1 {
-                promote_first_slice_owners(&self.decoded, &mut self.slice_idx);
+                promote_first_slice_owners(self.decoded.whole(), self.slice_idx.whole_mut());
+                self.split_owner_map_outdated();
             }
             self.cur_slice_idx = self.cur_slice_idx.wrapping_add(1);
-
-            // WPP entropy synchronization is scoped to one independent slice.
-            // A snapshot produced by a previous tile-slice must never seed a row
-            // in this slice merely because its absolute picture row aliases.
-            self.wpp_ctx_snap.fill(None);
-            self.wpp_ictx_snap.fill(None);
-            self.wpp_palette_snap.fill(None);
-            self.wpp_pctx_snap.fill(None);
-            // Record this slice's loop_filter_across_slices flag so boundary
-            // filtering can consult the owning slice (§8.7.1).
-            let idx = self.cur_slice_idx as usize;
-            if self.slice_lf_across.len() <= idx {
-                self.slice_lf_across
-                    .resize(idx + 1, hdr.slice_loop_filter_across_slices);
-            }
-            self.slice_lf_across[idx] = hdr.slice_loop_filter_across_slices;
-            let this_deblock = SliceDeblock {
-                disabled: hdr.deblocking_disabled,
-                beta_offset_div2: hdr.beta_offset_div2,
-                tc_offset_div2: hdr.tc_offset_div2,
-            };
-            if self.slice_deblock.len() <= idx {
-                self.slice_deblock.resize(idx + 1, this_deblock);
-            }
-            self.slice_deblock[idx] = this_deblock;
-            let slice_qp = clamp_qpy(hdr.slice_qp, self.bd);
-            self.slice_qp = slice_qp;
-            self.qp_y_prev = slice_qp;
-            self.cur_qp = slice_qp;
-            self.cu_qp_delta_val = 0;
-            self.is_cu_qp_delta_coded = false;
-            self.is_cu_chroma_qp_offset_coded = false;
-            self.cu_chroma_qp_offset_cb = 0;
-            self.cu_chroma_qp_offset_cr = 0;
-            self.sao_luma = hdr.sao_luma;
-            self.sao_chroma = hdr.sao_chroma;
-            self.slice_cb_qp_offset = hdr.cb_qp_offset;
-            self.slice_cr_qp_offset = hdr.cr_qp_offset;
-            self.cu_chroma_qp_offset_enabled = hdr.cu_chroma_qp_offset_enabled;
-            self.slice_act_y_qp_offset = hdr.act_y_qp_offset;
-            self.slice_act_cb_qp_offset = hdr.act_cb_qp_offset;
-            self.slice_act_cr_qp_offset = hdr.act_cr_qp_offset;
-            self.deblocking_disabled = hdr.deblocking_disabled;
-            self.beta_offset_div2 = hdr.beta_offset_div2;
-            self.tc_offset_div2 = hdr.tc_offset_div2;
-            let qp = slice_qp.clamp(0, 51) as u8;
-            // CABAC init type (§9.3.2.2): I=0; P=1/2 and B=2/1, swapped by
-            // cabac_init_flag. Using the I-slice tables for every slice leaves
-            // the inter contexts mis-initialized and eventually desyncs CABAC.
-            let init_type = match hdr.slice_type {
-                crate::inter::SLICE_I => 0u8,
-                crate::inter::SLICE_P => {
-                    if hdr.cabac_init {
-                        2
-                    } else {
-                        1
-                    }
-                }
-                _ => {
-                    if hdr.cabac_init {
-                        1
-                    } else {
-                        2
-                    }
-                }
-            };
-            self.ctx = ContextSet::init(init_type, qp);
-            self.ictx = IntraModeContexts::init(init_type, qp);
-            self.pctx = crate::cabac::PaletteContexts::init(qp);
-            let num_comps = if self.sps.chroma_idc == 0 { 1 } else { 3 };
-            let init = if self.pps.palette_predictor_initializer_present {
-                self.pps.palette_predictor_initializers.clone()
-            } else {
-                self.sps.palette_predictor_initializers.clone()
-            };
-            self.palette_predictor.reset_from(&init, num_comps);
-        } else {
-            // Dependent segment inherits contexts/state; only the QP predictor
-            // resets at the segment's first quantization group (handled by the
-            // QG logic), so continue with the retained context.
+            self.record_slice_filter_parameters(hdr);
+            self.enter_independent_slice(hdr)?;
         }
         let starts = (!sub_starts.is_empty()).then_some(sub_starts);
-        self.decode_slice_ctx(hdr.slice_segment_address, starts)
+        self.decode_slice_ctx_with(hdr.slice_segment_address, starts, pool)
+    }
+
+    /// Record, under the current slice's index, what the loop filters need to
+    /// know of the slice.
+    fn record_slice_filter_parameters(&mut self, hdr: &SliceHeader) {
+        // The loop_filter_across_slices flag, so boundary filtering can
+        // consult the owning slice (§8.7.1).
+        let idx = self.cur_slice_idx as usize;
+        if self.slice_lf_across.len() <= idx {
+            self.slice_lf_across
+                .resize(idx + 1, hdr.slice_loop_filter_across_slices);
+        }
+        self.slice_lf_across[idx] = hdr.slice_loop_filter_across_slices;
+        let this_deblock = SliceDeblock {
+            disabled: hdr.deblocking_disabled,
+            beta_offset_div2: hdr.beta_offset_div2,
+            tc_offset_div2: hdr.tc_offset_div2,
+        };
+        if self.slice_deblock.len() <= idx {
+            self.slice_deblock.resize(idx + 1, this_deblock);
+        }
+        self.slice_deblock[idx] = this_deblock;
+    }
+
+    /// Reset the entropy contexts and all state a slice owns for the slice
+    /// that the independent segment of `hdr` begins.
+    fn enter_independent_slice(&mut self, hdr: &SliceHeader) -> Result<(), DecodeError> {
+        self.slice_type = hdr.slice_type;
+        if hdr.slice_type != crate::inter::SLICE_I {
+            self.may_have_inter = true;
+            self.ensure_motion()?;
+        }
+        self.cabac_init = hdr.cabac_init;
+        self.pred_weights = hdr.pred_weights.clone();
+        self.mvd_l1_zero = hdr.mvd_l1_zero;
+        self.temporal_mvp = hdr.temporal_mvp;
+        self.max_num_merge_cand = hdr.max_num_merge_cand.clamp(1, 5);
+        self.use_integer_mv = hdr.use_integer_mv;
+        self.collocated_from_l0 = hdr.collocated_from_l0;
+        self.collocated_ref_idx = hdr.collocated_ref_idx;
+        self.last_pu_merge = false;
+        self.cur_cu_inter = false;
+
+        // WPP entropy synchronization is scoped to one independent slice.
+        // A snapshot produced by a previous tile-slice must never seed a row
+        // in this slice merely because its absolute picture row aliases.
+        self.wpp_snap = None;
+        let slice_qp = clamp_qpy(hdr.slice_qp, self.bd);
+        self.slice_qp = slice_qp;
+        self.qp_y_prev = slice_qp;
+        self.cur_qp = slice_qp;
+        self.cu_qp_delta_val = 0;
+        self.is_cu_qp_delta_coded = false;
+        self.is_cu_chroma_qp_offset_coded = false;
+        self.cu_chroma_qp_offset_cb = 0;
+        self.cu_chroma_qp_offset_cr = 0;
+        self.sao_luma = hdr.sao_luma;
+        self.sao_chroma = hdr.sao_chroma;
+        self.slice_cb_qp_offset = hdr.cb_qp_offset;
+        self.slice_cr_qp_offset = hdr.cr_qp_offset;
+        self.cu_chroma_qp_offset_enabled = hdr.cu_chroma_qp_offset_enabled;
+        self.slice_act_y_qp_offset = hdr.act_y_qp_offset;
+        self.slice_act_cb_qp_offset = hdr.act_cb_qp_offset;
+        self.slice_act_cr_qp_offset = hdr.act_cr_qp_offset;
+        self.deblocking_disabled = hdr.deblocking_disabled;
+        self.beta_offset_div2 = hdr.beta_offset_div2;
+        self.tc_offset_div2 = hdr.tc_offset_div2;
+        let qp = slice_qp.clamp(0, 51) as u8;
+        // CABAC init type (§9.3.2.2): I=0; P=1/2 and B=2/1, swapped by
+        // cabac_init_flag. Using the I-slice tables for every slice leaves
+        // the inter contexts mis-initialized and eventually desyncs CABAC.
+        let init_type = match hdr.slice_type {
+            crate::inter::SLICE_I => 0u8,
+            crate::inter::SLICE_P => {
+                if hdr.cabac_init {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => {
+                if hdr.cabac_init {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
+        self.ctx = ContextSet::init(init_type, qp);
+        self.ictx = IntraModeContexts::init(init_type, qp);
+        self.pctx = crate::cabac::PaletteContexts::init(qp);
+        let num_comps = if self.sps.chroma_idc == 0 { 1 } else { 3 };
+        let init = if self.pps.palette_predictor_initializer_present {
+            self.pps.palette_predictor_initializers.clone()
+        } else {
+            self.sps.palette_predictor_initializers.clone()
+        };
+        self.palette_predictor.reset_from(&init, num_comps);
+        Ok(())
     }
 
     /// Decode one CTB at grid position `(rx, ry)`: parse SAO params, run the
@@ -869,11 +918,39 @@ impl<'cab> FullDecoder<'cab> {
         self.decode_one_ctb_inner(rx, ry, wpp, true)
     }
 
+    /// Keep the entropy state as it stands, after the second CTB of row `ry`
+    /// (of its tile), for the row below to start from (§9.3.2.2).
+    fn store_wpp_snapshot(&mut self, ry: usize) {
+        let snapshot = self.wpp_snap.get_or_insert_with(|| WppSnapshot {
+            row: ry,
+            ctx: self.ctx.clone(),
+            ictx: self.ictx,
+            palette: crate::palette::PalettePredictor::default(),
+            pctx: self.pctx,
+        });
+        snapshot.row = ry;
+        snapshot.ctx.clone_from(&self.ctx);
+        snapshot.ictx = self.ictx;
+        // The palette predictor is part of the state a row hands on.
+        snapshot.palette.clone_from(&self.palette_predictor);
+        snapshot.pctx = self.pctx;
+    }
+
+    /// Start from the entropy state kept for row `above`, if this decoder
+    /// kept one since its slice began (§9.3.2.5); otherwise change nothing.
+    fn sync_from_wpp_snapshot(&mut self, above: usize) {
+        if let Some(snapshot) = self.wpp_snap.as_ref().filter(|s| s.row == above) {
+            self.ctx.clone_from(&snapshot.ctx);
+            self.ictx = snapshot.ictx;
+            self.palette_predictor.clone_from(&snapshot.palette);
+            self.pctx = snapshot.pctx;
+        }
+    }
+
     /// As [`decode_one_ctb`], but `store_snap` controls whether the post-CTB-1
-    /// context snapshot is written into `wpp_ctx_snap`/`wpp_ictx_snap`. The
-    /// serial path needs it (rows share one decoder); the wavefront path sets
-    /// `false` and captures the snapshot directly from `self.ctx`/`self.ictx`,
-    /// avoiding the per-row `Vec<Option<..>>` allocations entirely.
+    /// context snapshot is kept in `wpp_snap`. The serial path needs it (rows
+    /// share one decoder); the wavefront path sets `false` and captures the
+    /// snapshot directly from `self.ctx`/`self.ictx`.
     #[inline]
     fn decode_one_ctb_inner(&mut self, rx: usize, ry: usize, wpp: bool, store_snap: bool) -> bool {
         let ctb = 1usize << self.log2_ctb;
@@ -892,22 +969,18 @@ impl<'cab> FullDecoder<'cab> {
 
         // Record the current CTB's tile so intra availability can reject
         // neighbors that fall in a different tile (§6.4.1).
-        self.cur_tile_id = match &self.tiles {
-            Some(g) => g.tile_id_at(rx, ry),
-            None => 0,
-        };
+        self.enter_tile_of_ctb(rx, ry);
+        self.begin_deferred_ctb(rx * ctb, ry * ctb);
         if self.sps.sao_enabled {
             self.parse_sao(rx, ry);
         }
         // New CTB → QG reset handled inside coding_unit via QG tracking.
         self.coding_quadtree(rx * ctb, ry * ctb, self.log2_ctb, 0);
+        self.end_deferred_ctb();
 
         // WPP: save context snapshot after the 2nd CTB of each row.
         if store_snap && wpp && rx == 1 {
-            self.wpp_ctx_snap[ry] = Some(self.ctx.clone());
-            self.wpp_ictx_snap[ry] = Some(self.ictx);
-            self.wpp_palette_snap[ry] = Some(self.palette_predictor.clone());
-            self.wpp_pctx_snap[ry] = Some(self.pctx);
+            self.store_wpp_snapshot(ry);
         }
 
         self.cab.decode_terminate() != 0
@@ -938,15 +1011,7 @@ impl<'cab> FullDecoder<'cab> {
         {
             return Ok(false);
         }
-        // Below a minimum amount of work the wavefront's fixed costs (runner
-        // spawn, per-row decoder construction, atomic coordination) outweigh the
-        // serial decode, and the diagonal ramp-up leaves most cores idle anyway.
-        // Require enough CTB rows to fill the pool plus a couple of diagonals,
-        // and a non-trivial total CTB count. Tuned conservatively; small stills
-        // fall through to the serial path.
-        let total_ctbs = self.ctb_cols * self.ctb_rows;
-        let enough_rows = self.ctb_rows >= pool.threads().max(2) + 2;
-        if total_ctbs < WAVEFRONT_MIN_CTBS || !enough_rows {
+        if !self.wavefront_pays(pool) {
             return Ok(false);
         }
         // The offset map is only needed after accepting the geometry for
@@ -962,8 +1027,49 @@ impl<'cab> FullDecoder<'cab> {
             Some(r) => r,
             None => return Ok(false),
         };
-        crate::wpp::run_wavefront(self, rbsp, &rows, pool)?;
+        let rows: Vec<crate::wpp::WavefrontRow<'_>> = rows
+            .iter()
+            .enumerate()
+            .map(|(ry, sub)| crate::wpp::WavefrontRow {
+                cabac: &rbsp[sub.start..sub.end],
+                follows_row_above: ry > 0,
+                // Every row has an entry point here.
+                checks_end_of_substream: false,
+            })
+            .collect();
+        // The row decoders mark their blocks in this decoder's maps.
+        self.split_maps_outdated();
+        crate::wpp::run_wavefront(self, &rows, pool, &|_, _| Ok(()))?;
         Ok(true)
+    }
+
+    /// Replace the entropy coding state, as a wavefront row does with the
+    /// state the row above had after its second CTB.
+    pub(crate) fn set_entropy_state(
+        &mut self,
+        ctx: ContextSet,
+        ictx: IntraModeContexts,
+        pctx: crate::cabac::PaletteContexts,
+        palette_predictor: crate::palette::PalettePredictor,
+    ) {
+        self.ctx = ctx;
+        self.ictx = ictx;
+        self.pctx = pctx;
+        self.palette_predictor = palette_predictor;
+    }
+
+    /// Whether a picture of this many CTBs has enough of them, in enough
+    /// rows, for a wavefront on `pool` to beat its fixed costs.
+    fn wavefront_pays(&self, pool: &crate::threadpool::ThreadPool) -> bool {
+        // Below a minimum amount of work the wavefront's fixed costs (runner
+        // spawn, per-row decoder construction, atomic coordination) outweigh the
+        // serial decode, and the diagonal ramp-up leaves most cores idle anyway.
+        // Require enough CTB rows to fill the pool plus a couple of diagonals,
+        // and a non-trivial total CTB count. Tuned conservatively; small stills
+        // fall through to the serial path.
+        let total_ctbs = self.ctb_cols * self.ctb_rows;
+        let enough_rows = self.ctb_rows >= pool.threads().max(2) + 2;
+        total_ctbs >= WAVEFRONT_MIN_CTBS && enough_rows
     }
 
     /// Number of CTB rows (public accessor for the wavefront driver).
@@ -1104,6 +1210,13 @@ impl<'cab> FullDecoder<'cab> {
     /// The engine and contexts (`self.cab`, `self.ctx`, `self.ictx`) must already
     /// be seeded by the caller: row 0 from I-slice init, row `r>0` from row
     /// `r-1`'s published snapshot.
+    ///
+    /// With `checks_end_of_substream`, a row that does not end its slice
+    /// segment must be followed by `end_of_subset_one_bit`, as it must be for
+    /// the serial decoder to go on to the next row without an entry point.
+    ///
+    /// The row decodes no further CTB once `failed` holds the error of any
+    /// row of the wavefront, and then returns `Ok`.
     pub(crate) fn decode_wavefront_row(
         &mut self,
         ry: usize,
@@ -1115,12 +1228,21 @@ impl<'cab> FullDecoder<'cab> {
             crate::cabac::PaletteContexts,
             crate::palette::PalettePredictor,
         )>,
+        checks_end_of_substream: bool,
+        failed: &std::sync::OnceLock<DecodeError>,
     ) -> Result<(), DecodeError> {
         let cols = self.ctb_cols;
+        let mut ended_segment = false;
         for rx in 0..cols {
             // Wavefront gate: wait until the row above is ≥ 2 CTBs ahead.
             if let Some(above) = above_progress {
                 above.wait_at_least(rx + 2);
+            }
+            // A row that fails or is given up releases the rows waiting on
+            // it, which would then decode from what it left undone. The
+            // picture is lost in any case, so every row stops here.
+            if failed.get().is_some() {
+                return Ok(());
             }
             let terminated = self.decode_one_ctb_inner(rx, ry, true, false);
 
@@ -1139,6 +1261,7 @@ impl<'cab> FullDecoder<'cab> {
             // observing `rx+1` can safely read our columns ≤ rx.
             progress.publish(rx + 1);
             if terminated {
+                ended_segment = true;
                 break;
             }
         }
@@ -1155,6 +1278,15 @@ impl<'cab> FullDecoder<'cab> {
         }
         // Ensure the row below can always advance past our last column.
         progress.publish(cols + 2);
+        if checks_end_of_substream
+            && !ended_segment
+            && ry + 1 < self.ctb_rows
+            && self.cab.decode_terminate() != 1
+        {
+            return Err(DecodeError::Bitstream(
+                "WPP end_of_sub_stream_one_bit must be 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -1163,7 +1295,7 @@ impl<'cab> FullDecoder<'cab> {
     /// sub-stream. `sub_starts[i]` is the byte offset of sub-stream `i` within
     /// the CABAC payload the engine currently holds (the one given to
     /// [`FullDecoder::new`] or [`FullDecoder::decode_segment`]).
-    pub(crate) fn decode_slice_ctx(
+    fn decode_slice_ctx(
         &mut self,
         start_ctb: usize,
         sub_starts: Option<&[usize]>,
@@ -1185,7 +1317,29 @@ impl<'cab> FullDecoder<'cab> {
     ) -> Result<(), DecodeError> {
         let grid = self.tiles.clone().unwrap();
         let total = self.ctb_cols * self.ctb_rows;
-        let start_ctb = start_ctb.min(total);
+        let empty: &[usize] = &[];
+        self.decode_tile_scan(
+            &grid,
+            start_ctb.min(total),
+            total,
+            0,
+            sub_starts.unwrap_or(empty),
+        );
+        Ok(())
+    }
+
+    /// Decode CTBs in tile scan from raster address `start_ctb` up to tile-scan
+    /// address `end_ts`, or to the end of the slice segment if that comes
+    /// first; returns whether it did. The engine is positioned at sub-stream
+    /// `first_substream` of `sub_starts`, the one `start_ctb` lies in.
+    fn decode_tile_scan(
+        &mut self,
+        grid: &crate::tiles::TileGrid,
+        start_ctb: usize,
+        end_ts: usize,
+        first_substream: usize,
+        sub_starts: &[usize],
+    ) -> bool {
         let start_ts = grid.rs_to_ts(start_ctb);
         let wpp = self.pps.entropy_coding_sync_enabled;
 
@@ -1194,12 +1348,10 @@ impl<'cab> FullDecoder<'cab> {
         // per tile; with WPP enabled there is one per CTB row *within* each tile
         // (§7.3.8.1), both laid out in tile-scan order. Precomputed by the caller
         // through the NAL→RBSP map so emulation-prevention bytes are handled.
-        let empty: &[usize] = &[];
-        let sub_starts: &[usize] = sub_starts.unwrap_or(empty);
 
         // Counter of how many sub-streams we've entered so far (indexes
         // `sub_starts`). The slice segment begins in sub-stream 0.
-        let mut substream = 0usize;
+        let mut substream = first_substream;
 
         // Seek the arithmetic engine to sub-stream `substream`, falling back to a
         // byte-aligned re-init of the contiguous stream when no entry point is
@@ -1229,8 +1381,10 @@ impl<'cab> FullDecoder<'cab> {
             self.qp_y_prev = self.slice_qp;
         }
 
+        // A decoder confined to one slice stops where the next slice begins.
+        let end_ts = self.own_ctbs.map_or(end_ts, |(_, end)| end_ts.min(end));
         let mut ts = start_ts;
-        while ts < total {
+        while ts < end_ts {
             let rs = grid.ts_to_rs(ts);
             let rx = rs % self.ctb_cols;
             let ry = rs / self.ctb_cols;
@@ -1260,24 +1414,9 @@ impl<'cab> FullDecoder<'cab> {
                     let ctb = 1usize << self.log2_ctb;
                     let ur_ok = rx + 1 < self.ctb_cols
                         && grid.tile_id_at(rx + 1, ry - 1) == grid.tile_id_at(rx, ry)
-                        && (self.cur_slice_idx <= 1
-                            || self.slice_idx_at((rx + 1) * ctb, (ry - 1) * ctb)
-                                == self.cur_slice_idx);
-                    if ur_ok
-                        && let (Some(ctx), Some(ictx)) = (
-                            self.wpp_ctx_snap[ry - 1].clone(),
-                            self.wpp_ictx_snap[ry - 1],
-                        )
-                    {
-                        self.ctx = ctx;
-                        self.ictx = ictx;
-                        // Palette predictor is part of the WPP sync state.
-                        if let Some(pal) = self.wpp_palette_snap[ry - 1].clone() {
-                            self.palette_predictor = pal;
-                        }
-                        if let Some(pc) = self.wpp_pctx_snap[ry - 1] {
-                            self.pctx = pc;
-                        }
+                        && self.same_slice((rx + 1) * ctb, (ry - 1) * ctb);
+                    if ur_ok {
+                        self.sync_from_wpp_snapshot(ry - 1);
                     }
                 }
                 self.qp_y_prev = self.slice_qp;
@@ -1288,18 +1427,15 @@ impl<'cab> FullDecoder<'cab> {
             // WPP model store: after the second CTB *of the tile row* (tile
             // column 1), keyed by absolute row so the next row can restore it.
             if wpp && rx == tile_col0 + 1 {
-                self.wpp_ctx_snap[ry] = Some(self.ctx.clone());
-                self.wpp_ictx_snap[ry] = Some(self.ictx);
-                self.wpp_palette_snap[ry] = Some(self.palette_predictor.clone());
-                self.wpp_pctx_snap[ry] = Some(self.pctx);
+                self.store_wpp_snapshot(ry);
             }
 
             if terminated {
-                break;
+                return true;
             }
             ts += 1;
         }
-        Ok(())
+        false
     }
 
     /// Re-initialize the CABAC context models and intra-mode contexts for the
@@ -1374,6 +1510,9 @@ impl<'cab> FullDecoder<'cab> {
         // positioned by the caller); each later CTB row is the next sub-stream.
         let mut substream = 0usize;
 
+        // A decoder confined to one slice stops where the next slice begins.
+        let end_ctb = self.own_ctbs.map_or(total, |(_, end)| end.min(total));
+
         for ry in start_ry..self.ctb_rows {
             // Only the first row of this segment starts at its column offset;
             // subsequent rows start at column 0.
@@ -1402,28 +1541,18 @@ impl<'cab> FullDecoder<'cab> {
             if wpp && ry > 0 && rx_start == 0 {
                 self.reinit_slice_contexts();
                 self.qp_y_prev = self.slice_qp;
-                let ur_ok = cols > 1
-                    && (self.cur_slice_idx <= 1
-                        || self.slice_idx_at(ctb, (ry - 1) * ctb) == self.cur_slice_idx);
-                if ur_ok
-                    && let (Some(c), Some(ic)) = (
-                        self.wpp_ctx_snap[ry - 1].clone(),
-                        self.wpp_ictx_snap[ry - 1],
-                    )
-                {
-                    self.ctx = c;
-                    self.ictx = ic;
-                    if let Some(pal) = self.wpp_palette_snap[ry - 1].clone() {
-                        self.palette_predictor = pal;
-                    }
-                    if let Some(pc) = self.wpp_pctx_snap[ry - 1] {
-                        self.pctx = pc;
-                    }
+                let ur_ok = cols > 1 && self.same_slice(ctb, (ry - 1) * ctb);
+                if ur_ok {
+                    self.sync_from_wpp_snapshot(ry - 1);
                 }
             }
 
             let mut terminated = false;
             for rx in rx_start..cols {
+                if ry * cols + rx >= end_ctb {
+                    terminated = true;
+                    break;
+                }
                 let end = self.decode_one_ctb(rx, ry, wpp);
                 if end {
                     // end_of_slice_segment_flag: this slice segment is complete.
@@ -1652,19 +1781,19 @@ impl<'cab> FullDecoder<'cab> {
             deblocking_disabled: self.deblocking_disabled,
             default_qp: self.slice_qp as i16,
             log2_ctb: self.log2_ctb,
-            qp_y_map: &self.qp_y_map[..],
+            qp_y_map: self.qp_y_map.whole(),
             tqb: if self.pps.transquant_bypass_enabled {
-                &self.tqb[..]
+                self.tqb.whole()
             } else {
                 &[]
             },
-            edge_v: &self.edge_v[..],
-            edge_h: &self.edge_h[..],
-            bs_v: &self.bs_v[..],
-            bs_h: &self.bs_h[..],
-            pcm: &self.pcm[..],
+            edge_v: self.edge_v.whole(),
+            edge_h: self.edge_h.whole(),
+            bs_v: self.bs_v.whole(),
+            bs_h: self.bs_h.whole(),
+            pcm: self.pcm.whole(),
             slice_idx: if self.slice_lf_across.len() > 2 {
-                &self.slice_idx[..]
+                self.slice_idx.whole()
             } else {
                 &[]
             },
@@ -1707,7 +1836,7 @@ impl<'cab> FullDecoder<'cab> {
             self.sao.len(),
             "parallel SAO parameter map"
         ];
-        for (dst, src) in params.iter_mut().zip(self.sao.iter()) {
+        for (dst, src) in params.iter_mut().zip(self.sao.whole().iter()) {
             *dst = crate::sao::SaoCtbParams {
                 type_idx: src.type_idx,
                 offsets: src.offsets,
@@ -1745,7 +1874,7 @@ impl<'cab> FullDecoder<'cab> {
     fn sao_usage(&self) -> ([bool; 3], [bool; 3]) {
         let mut active = [false; 3];
         let mut needs_src = [false; 3];
-        for sao in self.sao.iter() {
+        for sao in self.sao.whole().iter() {
             if self.sao_luma {
                 active[0] |= sao.type_idx[0] != 0;
                 needs_src[0] |= sao.type_idx[0] == 2;
@@ -1762,8 +1891,8 @@ impl<'cab> FullDecoder<'cab> {
 
     fn has_loop_filter_exempt_blocks(&self) -> bool {
         // Only a PPS that enables transquant bypass can mark any TQB blocks.
-        (self.pps.transquant_bypass_enabled && self.tqb.iter().any(|&b| b))
-            || (self.sps.pcm_loop_filter_disabled && self.pcm.iter().any(|&b| b))
+        (self.pps.transquant_bypass_enabled && self.tqb.whole().iter().any(|&b| b))
+            || (self.sps.pcm_loop_filter_disabled && self.pcm.whole().iter().any(|&b| b))
     }
 
     /// Whether SAO edge-offset must honour slice/tile/PCM/TQB boundary
@@ -1793,9 +1922,9 @@ impl<'cab> FullDecoder<'cab> {
             log2_ctb: self.log2_ctb,
             sub_w: self.sub_w,
             sub_h: self.sub_h,
-            slice_idx: &self.slice_idx[..],
-            tqb: &self.tqb[..],
-            pcm: &self.pcm[..],
+            slice_idx: self.slice_idx.whole(),
+            tqb: self.tqb.whole(),
+            pcm: self.pcm.whole(),
             loop_filter_across_slices: self.pps.loop_filter_across_slices
                 && self.slice_lf_across.iter().all(|&f| f),
             loop_filter_across_tiles: self
@@ -1803,7 +1932,7 @@ impl<'cab> FullDecoder<'cab> {
                 .as_ref()
                 .is_none_or(|g| g.loop_filter_across_tiles),
             pcm_loop_filter_disabled: self.sps.pcm_loop_filter_disabled,
-            tile_grid: self.tiles.as_ref(),
+            tile_grid: self.tiles.as_deref(),
         }
     }
 
@@ -1818,21 +1947,21 @@ impl<'cab> FullDecoder<'cab> {
         // run in place, avoiding full-plane clones for common BO-only pictures.
         let orig_y = if needs_src[0] {
             let mut snapshot = try_vec![0u16; self.y.len(), "SAO luma snapshot"];
-            snapshot.copy_from_slice(&self.y);
+            snapshot.copy_from_slice(self.y.whole());
             Some(snapshot)
         } else {
             None
         };
         let orig_cb = if needs_src[1] {
             let mut snapshot = try_vec![0u16; self.cb.len(), "SAO Cb snapshot"];
-            snapshot.copy_from_slice(&self.cb);
+            snapshot.copy_from_slice(self.cb.whole());
             Some(snapshot)
         } else {
             None
         };
         let orig_cr = if needs_src[2] {
             let mut snapshot = try_vec![0u16; self.cr.len(), "SAO Cr snapshot"];
-            snapshot.copy_from_slice(&self.cr);
+            snapshot.copy_from_slice(self.cr.whole());
             Some(snapshot)
         } else {
             None
@@ -2300,6 +2429,32 @@ impl<'cab> FullDecoder<'cab> {
         // terminate→align sequence as a WPP/tile sub-stream boundary.
         self.cab.byte_align();
 
+        if !self.defer_pcm_samples(x0, y0, log2_cb) {
+            self.read_pcm_samples_into_planes(x0, y0, n);
+        }
+
+        // Raw fixed-length reads refill the reservoir in whole-byte batches.
+        // Return any prefetched, unconsumed bytes before clearing it; otherwise
+        // reinitialisation skips CABAC bytes following the PCM block. The PCM
+        // sample count is byte-aligned by construction.
+        self.cab.reinit_after_pcm();
+
+        // Bookkeeping: I_PCM CUs are intra (mode irrelevant for prediction but
+        // needed for neighbor availability), lossless-like for the deblocking
+        // filter when pcm_loop_filter_disabled, and always "decoded".
+        self.set_mode(x0, y0, n, MODE_DC);
+        self.set_pcm(x0, y0, n);
+        self.mark_decoded(x0, y0, n);
+        self.mark_block_edges(x0, y0, n, 2);
+        // PCM CUs carry no delta QP; QpY stays at the predicted value.
+        let cur_qp = clamp_qpy(self.cur_qp, self.bd);
+        self.qp_y_prev = cur_qp;
+        self.cur_qp = cur_qp;
+        self.set_qp(x0, y0, n, cur_qp);
+    }
+
+    /// Read the samples of an I_PCM coding unit straight into the planes.
+    fn read_pcm_samples_into_planes(&mut self, x0: usize, y0: usize, n: usize) {
         // Luma samples: n×n, each pcm_bit_depth_luma bits, scaled to bd.
         let pbd_y = (self.sps.pcm_bit_depth_luma as u32).min(self.bd as u32);
         let shift_y = self.bd as u32 - pbd_y;
@@ -2354,25 +2509,6 @@ impl<'cab> FullDecoder<'cab> {
                 }
             }
         }
-
-        // Raw fixed-length reads refill the reservoir in whole-byte batches.
-        // Return any prefetched, unconsumed bytes before clearing it; otherwise
-        // reinitialisation skips CABAC bytes following the PCM block. The PCM
-        // sample count is byte-aligned by construction.
-        self.cab.reinit_after_pcm();
-
-        // Bookkeeping: I_PCM CUs are intra (mode irrelevant for prediction but
-        // needed for neighbor availability), lossless-like for the deblocking
-        // filter when pcm_loop_filter_disabled, and always "decoded".
-        self.set_mode(x0, y0, n, MODE_DC);
-        self.set_pcm(x0, y0, n);
-        self.mark_decoded(x0, y0, n);
-        self.mark_block_edges(x0, y0, n, 2);
-        // PCM CUs carry no delta QP; QpY stays at the predicted value.
-        let cur_qp = clamp_qpy(self.cur_qp, self.bd);
-        self.qp_y_prev = cur_qp;
-        self.cur_qp = cur_qp;
-        self.set_qp(x0, y0, n, cur_qp);
     }
 
     fn set_pcm(&mut self, x0: usize, y0: usize, size: usize) {
@@ -2437,7 +2573,10 @@ impl<'cab> FullDecoder<'cab> {
         let mut g = (y0 / 4) * gw + gx;
         let mut yy = y0;
         while yy < y_end {
-            self.pu_edge_v[g] = true;
+            // A decoder of intra slices only has no such map.
+            if let Some(edge) = self.pu_edge_v.get_mut(g) {
+                *edge = true;
+            }
             g += gw;
             yy += 4;
         }
@@ -2454,7 +2593,9 @@ impl<'cab> FullDecoder<'cab> {
         let mut g = (y0 / 4) * gw + x0 / 4;
         let mut xx = x0;
         while xx < x_end {
-            self.pu_edge_h[g] = true;
+            if let Some(edge) = self.pu_edge_h.get_mut(g) {
+                *edge = true;
+            }
             g += 1;
             xx += 4;
         }
@@ -2485,13 +2626,13 @@ impl<'cab> FullDecoder<'cab> {
         // In an all-intra picture every TU/PU boundary was assigned BS=2 as it
         // was decoded. The post-picture inter/coefficient derivation would only
         // rescan the complete metadata grid without changing anything.
-        if !self.may_have_inter || self.motion.iter().all(|mi| mi.is_intra) {
+        if !self.may_have_inter || self.motion.whole().iter().all(|mi| mi.is_intra) {
             return;
         }
         let gw = self.grid_w;
         let gh = self.grid_h;
-        let motion = self.motion.get(..gw * gh);
-        let nz_coeff = &self.nz_coeff[..];
+        let motion = self.motion.whole().get(..gw * gh);
+        let nz_coeff = self.nz_coeff.whole();
 
         // Only the 8-sample grid is filtered. A vertical edge uses every
         // 4-sample row, but only even columns in the metadata grid. A
@@ -2501,19 +2642,19 @@ impl<'cab> FullDecoder<'cab> {
                 (0..gh).step_by(1),
                 (2..gw).step_by(2),
                 1,
-                &self.tu_edge_v[..],
-                &self.pu_edge_v[..],
-                &mut self.bs_v[..],
-                &mut self.edge_v[..],
+                self.tu_edge_v.whole(),
+                self.pu_edge_v.whole(),
+                self.bs_v.whole_mut(),
+                self.edge_v.whole_mut(),
             ),
             (
                 (2..gh).step_by(2),
                 (0..gw).step_by(1),
                 gw,
-                &self.tu_edge_h[..],
-                &self.pu_edge_h[..],
-                &mut self.bs_h[..],
-                &mut self.edge_h[..],
+                self.tu_edge_h.whole(),
+                self.pu_edge_h.whole(),
+                self.bs_h.whole_mut(),
+                self.edge_h.whole_mut(),
             ),
         ];
         for (rows, cols, neighbor_step, tu_edge, pu_edge, bs, edge) in directions {
@@ -3117,7 +3258,7 @@ impl<'cab> FullDecoder<'cab> {
                 &mut self.coeff_scratch,
             );
             self.cur_tu_rdpcm = rdpcm;
-            self.reconstruct_luma(
+            self.luma_block(
                 x0,
                 y0,
                 log2_ts,
@@ -3130,7 +3271,7 @@ impl<'cab> FullDecoder<'cab> {
             );
         } else if !self.cur_cu_inter {
             // prediction only (no residual) still needs to fill rec for neighbors
-            self.predict_only_luma(x0, y0, log2_ts, luma_mode);
+            self.luma_prediction_block(x0, y0, log2_ts, luma_mode);
         }
 
         // chroma
@@ -3400,11 +3541,9 @@ impl<'cab> FullDecoder<'cab> {
         let pred = &self.scratch.pred[..n * n];
         if valid_w != 0
             && valid_h != 0
-            && let Some(dst) = plane_tail_mut(&mut self.y, stride, x0, y0)
+            && let Some(mut dst) = self.y.block_mut(stride, (x0, y0), (valid_w, valid_h))
         {
-            add_residual_into_i32(
-                &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd,
-            );
+            add_residual_into_i32(&self.exec, &mut dst, pred, res, n, self.bd);
         }
         self.mark_decoded(x0, y0, n);
     }
@@ -3435,11 +3574,9 @@ impl<'cab> FullDecoder<'cab> {
         let plane = if is_cb { &mut self.cb } else { &mut self.cr };
         if valid_w != 0
             && valid_h != 0
-            && let Some(dst) = plane_tail_mut(plane, stride, x0, y0)
+            && let Some(mut dst) = plane.block_mut(stride, (x0, y0), (valid_w, valid_h))
         {
-            add_residual_into_i32(
-                &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd_c,
-            );
+            add_residual_into_i32(&self.exec, &mut dst, pred, res, n, self.bd_c);
         }
     }
 
@@ -3746,7 +3883,7 @@ impl<'cab> FullDecoder<'cab> {
             cu,
             size,
             num_comps,
-            [self.y.deref_mut(), self.cb.deref_mut(), self.cr.deref_mut()],
+            [&mut self.y, &mut self.cb, &mut self.cr],
             strides,
             dims,
             origins,
@@ -3933,7 +4070,7 @@ enum IntraComponent {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn gather_intra_refs(
-    plane: &[u16],
+    plane: &Plane<u16>,
     (width, height): (usize, usize),
     (x0, y0): (usize, usize),
     (cell_w, cell_h): (usize, usize),
@@ -3953,20 +4090,45 @@ fn gather_intra_refs(
         let valid_h = height.saturating_sub(y0).min(left.len());
         // An unaligned origin needs unit steps so no group crosses a cell.
         let step = if y0 & (cell_h - 1) == 0 { cell_h } else { 1 };
-        for start in (0..valid_h).step_by(step).rev() {
-            let y = y0 + start;
-            let end = (start + step).min(valid_h);
-            if available(x, y) {
-                for (dy, dst) in left[start..end].iter_mut().enumerate() {
-                    *dst = plane[(y + dy) * width + x];
+        // Nearly always the column is available from the top down to some
+        // row and missing below it: the block to the left is decoded, the one
+        // below-left may not be. Read that run in one pass.
+        let mut run = 0;
+        while run < valid_h && available(x, y0 + run) {
+            run += step;
+        }
+        let run = run.min(valid_h);
+        let nothing_below = (run + step..valid_h)
+            .step_by(step)
+            .all(|start| !available(x, y0 + start));
+        if nothing_below {
+            if run != 0 {
+                // One sample at a time: a slice of the plane down the column
+                // would take in the blocks to the right and left of it.
+                let column = (y0 * width + x..).step_by(width);
+                for (dst, index) in left[..run].iter_mut().zip(column) {
+                    *dst = plane[index];
                 }
-                if previous.is_none() {
-                    let first = left[end - 1];
-                    left[end..].fill(first);
+                let last = left[run - 1];
+                left[run..].fill(last);
+                previous = Some(left[0]);
+            }
+        } else {
+            for start in (0..valid_h).step_by(step).rev() {
+                let y = y0 + start;
+                let end = (start + step).min(valid_h);
+                if available(x, y) {
+                    for (dy, dst) in left[start..end].iter_mut().enumerate() {
+                        *dst = plane[(y + dy) * width + x];
+                    }
+                    if previous.is_none() {
+                        let first = left[end - 1];
+                        left[end..].fill(first);
+                    }
+                    previous = Some(left[start]);
+                } else if let Some(last) = previous {
+                    left[start..end].fill(last);
                 }
-                previous = Some(left[start]);
-            } else if let Some(last) = previous {
-                left[start..end].fill(last);
             }
         }
     }
@@ -4030,12 +4192,12 @@ fn gather_intra_refs(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn gather_chroma_primary_edge(
-    plane: &[u16],
+    plane: &Plane<u16>,
     (width, height): (usize, usize),
     (x0, y0): (usize, usize),
     (shift_x, shift_y): (u32, u32),
     grid_w: usize,
-    decoded: &[bool],
+    decoded: &Plane<bool>,
     vertical: bool,
     refs: &mut [u16],
 ) -> bool {
@@ -4048,10 +4210,7 @@ fn gather_chroma_primary_edge(
         let grid_row = (y >> shift_y) * grid_w;
         let first = grid_row + (x0 >> shift_x);
         let last = grid_row + ((x0 + count - 1) >> shift_x);
-        if !decoded
-            .get(first..=last)
-            .is_some_and(|cells| cells.iter().all(|&cell| cell))
-        {
+        if last >= decoded.len() || !decoded[first..last + 1].iter().all(|&cell| cell) {
             return false;
         }
         let start = y * width + x0;
@@ -4064,86 +4223,54 @@ fn gather_chroma_primary_edge(
         let grid_col = x >> shift_x;
         let first = (y0 >> shift_y) * grid_w + grid_col;
         let last = ((y0 + count - 1) >> shift_y) * grid_w + grid_col;
-        if !decoded
-            .get(first..=last)
-            .is_some_and(|cells| cells.iter().step_by(grid_w).all(|&cell| cell))
-        {
+        // One cell and one sample at a time: a slice down the column would
+        // take in the blocks to the right and left of it.
+        if last >= decoded.len() || !(first..=last).step_by(grid_w).all(|cell| decoded[cell]) {
             return false;
         }
         let start = y0 * width + x;
-        let last = start + (count - 1) * width;
-        for (dst, &sample) in refs
-            .iter_mut()
-            .zip(plane[start..=last].iter().step_by(width))
-        {
-            *dst = sample;
+        for (dst, index) in refs.iter_mut().zip((start..).step_by(width)) {
+            *dst = plane[index];
         }
     }
     true
 }
 
-#[inline]
-fn plane_tail_mut(plane: &mut [u16], stride: usize, x0: usize, y0: usize) -> Option<&mut [u16]> {
-    if stride == 0 {
-        return None;
-    }
-    let off = y0.checked_mul(stride)?.checked_add(x0)?;
-    plane.get_mut(off..)
-}
-
-/// Copy the `W`-wide rows of `pred` to the start of every `stride`-long row
-/// of `dst`, for as many rows as both hold.
+/// Copy the `W`-wide rows of `pred` to the rows of `dst`, for as many rows as
+/// both hold.
 #[inline(always)]
-fn copy_pred_rows<const W: usize>(dst: &mut [u16], stride: usize, pred: &[u16]) {
-    for (dst, src) in dst.chunks_mut(stride).zip(pred.as_chunks::<W>().0) {
+fn copy_pred_rows<const W: usize>(dst: &mut BlockMut<'_, u16>, pred: &[u16]) {
+    for (dst, src) in dst.rows().zip(pred.as_chunks::<W>().0) {
         if let Some(dst) = dst.first_chunk_mut::<W>() {
             *dst = *src;
         }
     }
 }
 
-fn copy_pred_block_clipped(
-    dst: &mut [u16],
-    stride: usize,
-    pred: &[u16],
-    n: usize,
-    valid_w: usize,
-    valid_h: usize,
-) {
-    if n == 0 || stride == 0 {
-        return;
-    }
+/// Copy the prediction `pred`, `n`×`n` in rows of `n`, to `dst`: the part of
+/// the block that lies in the picture.
+fn copy_pred_block_clipped(dst: &mut BlockMut<'_, u16>, pred: &[u16], n: usize) {
     let Some(n2) = n.checked_mul(n) else {
         return;
     };
-    if pred.len() < n2 {
+    if n == 0 || pred.len() < n2 {
         return;
     }
-    let valid_w = valid_w.min(n).min(stride);
-    let valid_h = valid_h.min(n);
+    let pred = &pred[..n2];
     // A block fully inside the plane is copied in fixed-width rows, which
     // compile to plain loads and stores instead of a `memcpy` call per row.
-    if valid_w == n && valid_h == n && dst.len() >= (n - 1) * stride + n {
-        let pred = &pred[..n2];
+    if dst.width() == n && dst.height() == n {
         match n {
-            4 => return copy_pred_rows::<4>(dst, stride, pred),
-            8 => return copy_pred_rows::<8>(dst, stride, pred),
-            16 => return copy_pred_rows::<16>(dst, stride, pred),
-            32 => return copy_pred_rows::<32>(dst, stride, pred),
+            4 => return copy_pred_rows::<4>(dst, pred),
+            8 => return copy_pred_rows::<8>(dst, pred),
+            16 => return copy_pred_rows::<16>(dst, pred),
+            32 => return copy_pred_rows::<32>(dst, pred),
             _ => {}
         }
     }
-    for y in 0..valid_h {
-        let dst_off = y.saturating_mul(stride);
-        if dst_off >= dst.len() {
-            break;
-        }
-        let cols = valid_w.min(dst.len() - dst_off);
-        if cols == 0 {
-            break;
-        }
-        let row_off = y * n;
-        dst[dst_off..dst_off + cols].copy_from_slice(&pred[row_off..row_off + cols]);
+    let cols = dst.width().min(n);
+    for (dst, src) in dst.rows().zip(pred.chunks_exact(n)) {
+        dst[..cols].copy_from_slice(&src[..cols]);
     }
 }
 
@@ -4153,7 +4280,7 @@ fn copy_pred_block_clipped(
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn load_plane_block_clipped(
-    plane: &[u16],
+    plane: &Plane<u16>,
     stride: usize,
     width: usize,
     height: usize,
@@ -4174,21 +4301,19 @@ fn load_plane_block_clipped(
         return;
     }
 
-    let Some(row_off) = y0.checked_mul(stride) else {
+    // The last sample read; the block is in the picture, so `x0 < stride`.
+    let fits = (y0 + valid_h - 1)
+        .checked_mul(stride)
+        .and_then(|row_off| row_off.checked_add(x0 + valid_w))
+        .is_some_and(|end| end <= plane.len());
+    if !fits {
         pred.fill(0);
         return;
-    };
-    let Some(rows) = plane.get(row_off..) else {
-        pred.fill(0);
-        return;
-    };
-
-    for (src, dst) in rows
-        .chunks_exact(stride)
-        .take(valid_h)
-        .zip(pred.chunks_exact_mut(n))
-    {
-        dst[..valid_w].copy_from_slice(&src[x0..x0 + valid_w]);
+    }
+    // Only the samples of the block are borrowed, row by row.
+    let row_starts = (y0 * stride + x0..).step_by(stride);
+    for (start, dst) in row_starts.take(valid_h).zip(pred.chunks_exact_mut(n)) {
+        dst[..valid_w].copy_from_slice(&plane[start..start + valid_w]);
     }
 }
 
@@ -4235,7 +4360,7 @@ impl<'cab> FullDecoder<'cab> {
         // Fast path: no tiles and a single slice segment → the neighbor is
         // always available (the raster/tile-scan caller already guarantees it
         // was decoded). Avoids the per-CTB tile/slice map lookups.
-        if self.tiles.is_none() && self.cur_slice_idx <= 1 {
+        if self.tiles.is_none() && self.sole_slice() {
             return true;
         }
         if let Some(g) = &self.tiles
@@ -4246,22 +4371,21 @@ impl<'cab> FullDecoder<'cab> {
         // Same slice: the neighbor must belong to the slice currently being
         // decoded. Multi-slice CTBs are pre-tagged before SAO/CU syntax; with a
         // single slice the map stays uniformly 0, so only the tile check applies.
-        if self.cur_slice_idx <= 1 {
-            return true;
-        }
         let ctb = 1usize << self.log2_ctb;
-        let nbr = self.slice_idx_at(nrx * ctb, nry * ctb);
-        nbr == self.cur_slice_idx
+        self.same_slice(nrx * ctb, nry * ctb)
     }
 
     fn same_tile(&self, x: usize, y: usize) -> bool {
-        match &self.tiles {
-            None => true,
-            Some(g) => {
-                let ctb = self.log2_ctb;
-                g.tile_id_at(x >> ctb, y >> ctb) == self.cur_tile_id
-            }
-        }
+        self.cur_tile.contains(x, y)
+    }
+
+    /// Record the tile of the CTB at grid position `(rx, ry)` as the one being
+    /// decoded.
+    pub(crate) fn enter_tile_of_ctb(&mut self, rx: usize, ry: usize) {
+        self.cur_tile = match &self.tiles {
+            Some(grid) => grid.tile_area_at(rx, ry, self.log2_ctb),
+            None => crate::tiles::TileArea::WHOLE_PICTURE,
+        };
     }
 
     /// Whether luma sample (x, y) belongs to the current slice segment's slice.
@@ -4270,10 +4394,28 @@ impl<'cab> FullDecoder<'cab> {
     /// the whole `slice_idx` map stays 0 and `cur_slice_idx <= 1`.
     #[inline]
     fn same_slice(&self, x: usize, y: usize) -> bool {
-        if self.cur_slice_idx <= 1 {
+        if self.sole_slice() {
             return true;
         }
-        self.slice_idx_at(x, y) == self.cur_slice_idx
+        match self.own_ctbs {
+            Some((first, end)) => (first..end).contains(&self.ctb_addr_ts(x, y)),
+            None => self.slice_idx_at(x, y) == self.cur_slice_idx,
+        }
+    }
+
+    /// Whether every block decoded so far is in the current slice: the picture
+    /// is still on its first slice, and no other slice is being decoded at the
+    /// same time.
+    #[inline]
+    fn sole_slice(&self) -> bool {
+        self.cur_slice_idx <= 1 && self.own_ctbs.is_none()
+    }
+
+    /// Tile-scan address of the CTB that holds luma sample `(x, y)`.
+    #[inline]
+    fn ctb_addr_ts(&self, x: usize, y: usize) -> usize {
+        let rs = (y >> self.log2_ctb) * self.ctb_cols + (x >> self.log2_ctb);
+        self.tiles.as_ref().map_or(rs, |grid| grid.rs_to_ts(rs))
     }
 
     /// MinTbAddrZs for a luma sample location (§6.5.2), including tile-scan CTB
@@ -4378,13 +4520,17 @@ impl<'cab> FullDecoder<'cab> {
         };
         let cell_w = 4 / sub_w;
         let cell_h = 4 / sub_h;
+        // Read before `self.scratch` is borrowed.
+        let own_ctbs = self.own_ctbs;
+        let sole_slice = self.sole_slice();
+        let cur_tile = self.cur_tile;
         let above = &mut self.scratch.above[..2 * n + 1];
         let left = &mut self.scratch.left[..2 * n + 1];
-        if self.tiles.is_none() && self.cur_slice_idx <= 1 && !self.pps._constrained_intra_pred {
+        if self.tiles.is_none() && sole_slice && !self.pps._constrained_intra_pred {
             let shift_x = cell_w.trailing_zeros();
             let shift_y = cell_h.trailing_zeros();
             let grid_w = self.grid_w;
-            let decoded = &self.decoded[..];
+            let decoded = &self.decoded;
             if let Some(mode @ (2..=10 | 26..=34)) = chroma_mode
                 && (self.sps.chroma_idc != 3 || self.sps.intra_smoothing_disabled || n == 4)
             {
@@ -4434,11 +4580,17 @@ impl<'cab> FullDecoder<'cab> {
 
             // Coded dimensions are capped before the 4×4 metadata grid is built.
             let cell = (y / 4) * self.grid_w + x / 4;
-            self.decoded.get(cell).copied().unwrap_or(false)
-                && self.tiles.as_ref().is_none_or(|tiles| {
-                    tiles.tile_id_at(x >> self.log2_ctb, y >> self.log2_ctb) == self.cur_tile_id
-                })
-                && (self.cur_slice_idx <= 1
+            // The tile test and the test by address of the slice come first:
+            // while tiles or slices are decoded in parallel, the maps of
+            // another tile or slice are being written.
+            cur_tile.contains(x, y)
+                && own_ctbs.is_none_or(|(first, end)| {
+                let rs = (y >> self.log2_ctb) * self.ctb_cols + (x >> self.log2_ctb);
+                let ts = self.tiles.as_ref().map_or(rs, |tiles| tiles.rs_to_ts(rs));
+                (first..end).contains(&ts)
+            }) && self.decoded.get(cell).copied().unwrap_or(false)
+                && (sole_slice
+                    || own_ctbs.is_some()
                     || self.slice_idx.get(cell) == Some(&self.cur_slice_idx))
                 // As `cell_is_intra`, spelled out because `self.scratch` is
                 // mutably borrowed here.
@@ -4560,11 +4712,9 @@ impl<'cab> FullDecoder<'cab> {
             let res = &self.res_scratch16[..n * n];
             if valid_w != 0
                 && valid_h != 0
-                && let Some(dst) = plane_tail_mut(&mut self.y, stride, x0, y0)
+                && let Some(mut dst) = self.y.block_mut(stride, (x0, y0), (valid_w, valid_h))
             {
-                add_residual_into_i16(
-                    &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd,
-                );
+                add_residual_into_i16(&self.exec, &mut dst, pred, res, n, self.bd);
             }
             self.mark_decoded(x0, y0, n);
             return;
@@ -4638,11 +4788,9 @@ impl<'cab> FullDecoder<'cab> {
         let res = &self.res_scratch[..n * n];
         if valid_w != 0
             && valid_h != 0
-            && let Some(dst) = plane_tail_mut(&mut self.y, stride, x0, y0)
+            && let Some(mut dst) = self.y.block_mut(stride, (x0, y0), (valid_w, valid_h))
         {
-            add_residual_into_i32(
-                &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd,
-            );
+            add_residual_into_i32(&self.exec, &mut dst, pred, res, n, self.bd);
         }
         self.mark_decoded(x0, y0, n);
     }
@@ -4656,9 +4804,9 @@ impl<'cab> FullDecoder<'cab> {
         let valid_h = self.h.saturating_sub(y0).min(n);
         if valid_w != 0
             && valid_h != 0
-            && let Some(dst) = plane_tail_mut(&mut self.y, stride, x0, y0)
+            && let Some(mut dst) = self.y.block_mut(stride, (x0, y0), (valid_w, valid_h))
         {
-            copy_pred_block_clipped(dst, stride, pred, n, valid_w, valid_h);
+            copy_pred_block_clipped(&mut dst, pred, n);
         }
         self.mark_decoded(x0, y0, n);
     }
@@ -4810,7 +4958,7 @@ impl<'cab> FullDecoder<'cab> {
                     &mut self.coeff_scratch,
                 );
                 self.cur_tu_rdpcm = rdpcm;
-                self.reconstruct_chroma(
+                self.chroma_block(
                     true,
                     cx0,
                     ty,
@@ -4824,9 +4972,9 @@ impl<'cab> FullDecoder<'cab> {
                     cb_scale,
                 );
             } else if cb_scale != 0 {
-                self.reconstruct_cross_comp_only(true, cx0, ty, cn, mode, cb_scale);
+                self.chroma_cross_component_block(true, cx0, ty, cn, mode, cb_scale);
             } else if !self.cur_cu_inter {
-                self.predict_only_chroma(true, cx0, ty, cn, mode);
+                self.chroma_prediction_block(true, cx0, ty, cn, mode);
             }
         }
 
@@ -4873,7 +5021,7 @@ impl<'cab> FullDecoder<'cab> {
                     &mut self.coeff_scratch,
                 );
                 self.cur_tu_rdpcm = rdpcm;
-                self.reconstruct_chroma(
+                self.chroma_block(
                     false,
                     cx0,
                     ty,
@@ -4887,9 +5035,9 @@ impl<'cab> FullDecoder<'cab> {
                     cr_scale,
                 );
             } else if cr_scale != 0 {
-                self.reconstruct_cross_comp_only(false, cx0, ty, cn, mode, cr_scale);
+                self.chroma_cross_component_block(false, cx0, ty, cn, mode, cr_scale);
             } else if !self.cur_cu_inter {
-                self.predict_only_chroma(false, cx0, ty, cn, mode);
+                self.chroma_prediction_block(false, cx0, ty, cn, mode);
             }
         }
     }
@@ -5023,10 +5171,8 @@ impl<'cab> FullDecoder<'cab> {
             let res = &self.res_scratch16[..n2];
             if valid_w != 0 && valid_h != 0 {
                 let plane = if is_cb { &mut self.cb } else { &mut self.cr };
-                if let Some(dst) = plane_tail_mut(plane, stride, cx0, cy0) {
-                    add_residual_into_i16(
-                        &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd_c,
-                    );
+                if let Some(mut dst) = plane.block_mut(stride, (cx0, cy0), (valid_w, valid_h)) {
+                    add_residual_into_i16(&self.exec, &mut dst, pred, res, n, self.bd_c);
                 }
             }
             return;
@@ -5083,10 +5229,8 @@ impl<'cab> FullDecoder<'cab> {
         let res = &self.res_scratch[..n2];
         if valid_w != 0 && valid_h != 0 {
             let plane = if is_cb { &mut self.cb } else { &mut self.cr };
-            if let Some(dst) = plane_tail_mut(plane, stride, cx0, cy0) {
-                add_residual_into_i32(
-                    &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd_c,
-                );
+            if let Some(mut dst) = plane.block_mut(stride, (cx0, cy0), (valid_w, valid_h)) {
+                add_residual_into_i32(&self.exec, &mut dst, pred, res, n, self.bd_c);
             }
         }
     }
@@ -5125,10 +5269,8 @@ impl<'cab> FullDecoder<'cab> {
             let pred = &self.scratch.pred[..n2];
             let res = &self.res_scratch[..n2];
             let plane = if is_cb { &mut self.cb } else { &mut self.cr };
-            if let Some(dst) = plane_tail_mut(plane, stride, cx0, cy0) {
-                add_residual_into_i32(
-                    &self.exec, dst, stride, pred, res, n, valid_w, valid_h, self.bd_c,
-                );
+            if let Some(mut dst) = plane.block_mut(stride, (cx0, cy0), (valid_w, valid_h)) {
+                add_residual_into_i32(&self.exec, &mut dst, pred, res, n, self.bd_c);
             }
         }
     }
@@ -5141,8 +5283,8 @@ impl<'cab> FullDecoder<'cab> {
         if valid_w != 0 && valid_h != 0 {
             let plane = if is_cb { &mut self.cb } else { &mut self.cr };
             let pred = &self.scratch.pred[..n * n];
-            if let Some(dst) = plane_tail_mut(plane, stride, cx0, cy0) {
-                copy_pred_block_clipped(dst, stride, pred, n, valid_w, valid_h);
+            if let Some(mut dst) = plane.block_mut(stride, (cx0, cy0), (valid_w, valid_h)) {
+                copy_pred_block_clipped(&mut dst, pred, n);
             }
         }
     }
@@ -5251,8 +5393,10 @@ pub(crate) struct RowFactory {
 }
 
 // SAFETY: the raw pointers address buffers kept alive by the template decoder
-// for the whole wavefront scope. Concurrent access from row workers is disjoint
-// by the 2-CTB lag, so sharing/sending the factory is sound.
+// for as long as its workers run. The workers touch disjoint elements of them
+// (wavefront rows by the 2-CTB lag, tile and slice decoders by staying within
+// their own CTBs) and borrow no more than they touch (see `crate::plane`), so
+// sharing/sending the factory is sound.
 unsafe impl Send for RowFactory {}
 unsafe impl Sync for RowFactory {}
 
@@ -5260,8 +5404,10 @@ impl RowFactory {
     /// Build a per-row [`FullDecoder`] whose picture buffers alias the shared
     /// storage and whose engine is seeded from `row_cabac` + the given contexts.
     ///
-    /// SAFETY: caller upholds the lag discipline so this row's writes never race
-    /// another live row's, and the backing buffers outlive the returned decoder.
+    /// SAFETY: the caller keeps the decoder to elements that no other live
+    /// decoder is writing, and has it write only elements that no other reads
+    /// (the wavefront's lag, or the CTBs of its own tile or slice), and the
+    /// backing buffers outlive the returned decoder.
     pub(crate) unsafe fn make<'row>(
         &self,
         row_cabac: &'row [u8],
@@ -5316,15 +5462,13 @@ impl RowFactory {
             nz_coeff: mkb(self.nz_coeff),
             tu_edge_v: mkb(self.tu_edge_v),
             tu_edge_h: mkb(self.tu_edge_h),
-            // WPP rows are intra I-slices with no inter PU edges.
-            pu_edge_v: crate::plane::Plane::owned(
-                try_vec![false; self.grid_w * self.grid_h, "WPP PU edge map"],
-            ),
-            pu_edge_h: crate::plane::Plane::owned(
-                try_vec![false; self.grid_w * self.grid_h, "WPP PU edge map"],
-            ),
+            // The decoders made here decode intra slices only, which have no
+            // inter PU edges to mark.
+            pu_edge_v: crate::plane::Plane::owned(Vec::new()),
+            pu_edge_h: crate::plane::Plane::owned(Vec::new()),
             slice_idx: mku16(self.slice_idx),
             cur_slice_idx: 1,
+            own_ctbs: None,
             // WPP rows belong to a single slice; cross-slice filtering is not
             // gated within a wavefront. Default both entries to "allow".
             slice_lf_across: vec![true, true],
@@ -5366,7 +5510,7 @@ impl RowFactory {
             sao_chroma: self.sao_chroma,
             // WPP and tiles are mutually exclusive; row decoders never see tiles.
             tiles: None,
-            cur_tile_id: 0,
+            cur_tile: crate::tiles::TileArea::WHOLE_PICTURE,
             slice_cb_qp_offset: self.slice_cb_qp_offset,
             slice_cr_qp_offset: self.slice_cr_qp_offset,
             slice_act_y_qp_offset: self.slice_act_y_qp_offset,
@@ -5376,13 +5520,7 @@ impl RowFactory {
             beta_offset_div2: self.beta_offset_div2,
             tc_offset_div2: self.tc_offset_div2,
             sign_hiding: self.sign_hiding,
-            // Row-views capture the WPP snapshot directly from live contexts, so
-            // these arrays are never indexed here — keep them empty (no O(rows)
-            // allocation per row).
-            wpp_ctx_snap: Vec::new(),
-            wpp_ictx_snap: Vec::new(),
-            wpp_palette_snap: Vec::new(),
-            wpp_pctx_snap: Vec::new(),
+            wpp_snap: None,
             scratch: intra::IntraScratch::new(),
             deq_scratch: box_array(0),
             res_scratch: box_array(0),
@@ -5390,6 +5528,8 @@ impl RowFactory {
             deq_scratch16: box_array(0),
             res_scratch16: box_array(0),
             coeff_scratch: crate::cabac::CoeffScratch::new(box_array(0)),
+            deferred: None,
+            split_retained: None,
             deblock_scratch: crate::deblock::DeblockScratch::default(),
             strong_smoothing: self.strong_smoothing,
             slice_type: self.slice_type,
@@ -5809,11 +5949,9 @@ struct DecoderNeighbors<'a> {
     collocated_from_l0: bool,
     collocated_ref_idx: usize,
     log2_ctb: u32,
-    /// Tile grid and the current CTB's tile id, used so motion neighbor
-    /// availability rejects candidates from a different tile (§6.4.1). `None`
-    /// when the picture is a single tile.
-    tiles: Option<&'a crate::tiles::TileGrid>,
-    cur_tile_id: usize,
+    /// The current CTB's tile, so motion neighbor availability rejects
+    /// candidates from a different tile (§6.4.1).
+    cur_tile: crate::tiles::TileArea,
 }
 
 impl<'a> DecoderNeighbors<'a> {
@@ -5854,13 +5992,7 @@ impl<'a> crate::motion::Neighbors for DecoderNeighbors<'a> {
                 // A neighbor in a different tile is unavailable for motion
                 // derivation (§6.4.1); this also keeps CABAC context selection
                 // (skip/split) from reaching across a tile boundary.
-                if let Some(grid) = self.tiles {
-                    let ctb = self.log2_ctb;
-                    if grid.tile_id_at(x >> ctb, y >> ctb) != self.cur_tile_id {
-                        return false;
-                    }
-                }
-                true
+                self.cur_tile.contains(x, y)
             }
             None => false,
         }
@@ -6073,16 +6205,11 @@ impl<'cab> FullDecoder<'cab> {
         // from de265's root markTransformBlockBoundary call): this covers skip
         // CUs and rqt_root_cbf=0 CUs, for which no transform_unit runs.
         self.mark_tu_edges(x0, y0, cb);
-        fill_grid_rect(
-            &mut self.cu_skip_map,
-            self.grid_w,
-            self.grid_h,
-            x0,
-            y0,
-            cb,
-            cb,
-            skip,
-        );
+        for cells in grid_rect_rows(self.grid_w, self.grid_h, x0, y0, cb, cb) {
+            if let Some(row) = self.cu_skip_map.get_mut(cells) {
+                row.fill(skip);
+            }
+        }
 
         if skip {
             // Skip: single 2Nx2N merge PU, no residual.
@@ -6405,7 +6532,7 @@ impl<'cab> FullDecoder<'cab> {
 
     fn neighbors(&self) -> DecoderNeighbors<'_> {
         DecoderNeighbors {
-            motion: &self.motion,
+            motion: self.motion.whole(),
             log2_ctb: self.log2_ctb,
             decoded: &self.decoded,
             slice_idx: &self.slice_idx,
@@ -6419,8 +6546,7 @@ impl<'cab> FullDecoder<'cab> {
             ref_list1: &self.ref_list1,
             collocated_from_l0: self.collocated_from_l0,
             collocated_ref_idx: self.collocated_ref_idx,
-            tiles: self.tiles.as_ref(),
-            cur_tile_id: self.cur_tile_id,
+            cur_tile: self.cur_tile,
         }
     }
 
@@ -6725,7 +6851,7 @@ impl<'cab> FullDecoder<'cab> {
 
             let luma0 = if let Some(((sx, sy), _conforming)) = current_src0 {
                 crate::ibc::load_internal_block(
-                    &self.y,
+                    self.y.whole(),
                     self.w,
                     sx,
                     sy,
@@ -6774,7 +6900,7 @@ impl<'cab> FullDecoder<'cab> {
 
             let luma1 = if let Some(((sx, sy), _conforming)) = current_src1 {
                 crate::ibc::load_internal_block(
-                    &self.y,
+                    self.y.whole(),
                     self.w,
                     sx,
                     sy,
@@ -6830,7 +6956,7 @@ impl<'cab> FullDecoder<'cab> {
                 let bi_mc = self.exec.motion_bi_mc;
                 let uni_mc_weighted = self.exec.motion_uni_mc_weighted;
                 let bi_mc_weighted = self.exec.motion_bi_mc_weighted;
-                let dst = &mut self.y[dst_off..];
+                let dst = &mut self.y.whole_mut()[dst_off..];
 
                 match (luma0, luma1) {
                     (true, true) => {
@@ -6932,9 +7058,9 @@ impl<'cab> FullDecoder<'cab> {
                         // pre-filter current picture rather than truncating the
                         // chroma source coordinate.
                         let data = if plane == 0 {
-                            &self.cb[..]
+                            self.cb.whole()
                         } else {
-                            &self.cr[..]
+                            self.cr.whole()
                         };
                         let rp = crate::mc::RefPlane {
                             data,
@@ -7012,9 +7138,9 @@ impl<'cab> FullDecoder<'cab> {
                 let c1 = if let Some(mv) = current_mv1 {
                     if current_src1.is_some() {
                         let data = if plane == 0 {
-                            &self.cb[..]
+                            self.cb.whole()
                         } else {
-                            &self.cr[..]
+                            self.cr.whole()
                         };
                         let rp = crate::mc::RefPlane {
                             data,
@@ -7101,9 +7227,9 @@ impl<'cab> FullDecoder<'cab> {
                 let uni_mc_weighted = self.exec.motion_uni_mc_weighted;
                 let bi_mc_weighted = self.exec.motion_bi_mc_weighted;
                 let dst = if plane == 0 {
-                    &mut self.cb[dst_off..]
+                    &mut self.cb.whole_mut()[dst_off..]
                 } else {
-                    &mut self.cr[dst_off..]
+                    &mut self.cr.whole_mut()[dst_off..]
                 };
 
                 match (c0, c1) {
@@ -7266,52 +7392,36 @@ fn ref_frame_for_lists<'a>(
         .find(|f| f.poc == entry.poc)
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn add_residual_into_i32(
     exec: &ExecContext,
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    if !crate::reconstruct::can_reconstruct_full_block(
-        dst, stride, pred, res, n, valid_w, valid_h, bit_depth,
-    ) {
-        crate::reconstruct::add_residual_into_scalar(
-            dst, stride, pred, res, n, valid_w, valid_h, bit_depth,
-        );
+    if !crate::reconstruct::can_reconstruct_full_block(dst, pred, res, n, bit_depth) {
+        crate::reconstruct::add_residual_into_scalar(dst, pred, res, n, bit_depth);
         return;
     }
-    (exec.reconstruct)(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+    (exec.reconstruct)(dst, pred, res, n, bit_depth);
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn add_residual_into_i16(
     exec: &ExecContext,
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    if !crate::reconstruct::can_reconstruct_full_block(
-        dst, stride, pred, res, n, valid_w, valid_h, bit_depth,
-    ) {
-        crate::reconstruct::add_residual_into_scalar16(
-            dst, stride, pred, res, n, valid_w, valid_h, bit_depth,
-        );
+    if !crate::reconstruct::can_reconstruct_full_block(dst, pred, res, n, bit_depth) {
+        crate::reconstruct::add_residual_into_scalar16(dst, pred, res, n, bit_depth);
         return;
     }
-    (exec.reconstruct16)(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+    (exec.reconstruct16)(dst, pred, res, n, bit_depth);
 }
 
 /// Chroma QP mapping (Table 8-10). The input qPi is a nominal signed QP, so
@@ -7899,6 +8009,7 @@ fn ceil_log2(n: u64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::InterPartMode;
+    use super::Plane;
     use super::{
         ceil_log2, clamp_qpy, combine_mvp_mvd, derive_qpy_from_delta, fill_slice_owner_rect,
         gather_chroma_primary_edge, gather_intra_refs, inter_motion_differs,
@@ -7946,13 +8057,15 @@ mod tests {
                     // the edge to its full 2n samples would leave the picture.
                     let (w, h) = (x0 + count, y0 + count);
                     let grid_w = w.div_ceil(1 << shift_x);
-                    let mut decoded = vec![true; grid_w * h.div_ceil(1 << shift_y)];
+                    let mut decoded = Plane::owned(vec![true; grid_w * h.div_ceil(1 << shift_y)]);
 
                     for bit_depth in [8, 10, 16] {
                         let max = (1u32 << bit_depth) - 1;
-                        let plane: Vec<u16> = (0..w * h)
-                            .map(|i| (i as u32 * 38317 & max) as u16)
-                            .collect();
+                        let plane = Plane::owned(
+                            (0..w * h)
+                                .map(|i| (i as u32 * 38317 & max) as u16)
+                                .collect(),
+                        );
                         let mut full_above = vec![0; 2 * n + 1];
                         let mut full_left = vec![0; 2 * n + 1];
                         gather_intra_refs(
@@ -8015,7 +8128,7 @@ mod tests {
                     let (ref_x, ref_y) = if vertical { (x0, y0 - 1) } else { (x0 - 1, y0) };
                     decoded[(ref_y >> shift_y) * grid_w + (ref_x >> shift_x)] = false;
                     assert!(!gather_chroma_primary_edge(
-                        &vec![0; w * h],
+                        &Plane::owned(vec![0; w * h]),
                         (w, h),
                         (x0, y0),
                         (shift_x, shift_y),
@@ -8031,7 +8144,7 @@ mod tests {
 
     #[test]
     fn gather_intra_refs_checks_each_above_group_once() {
-        let plane: Vec<u16> = (0..37).collect();
+        let plane = Plane::owned((0..37).collect());
         let mut above = [0; 41];
         let mut left = [0; 41];
         let visited = std::cell::RefCell::new(Vec::new());
@@ -8074,7 +8187,7 @@ mod tests {
 
     #[test]
     fn gather_intra_refs_fills_gaps_in_scan_order() {
-        let plane: Vec<u16> = (0..48).collect();
+        let plane = Plane::owned((0..48).collect());
         let mut above = [u16::MAX; 9];
         let mut left = [u16::MAX; 9];
 
@@ -8118,6 +8231,93 @@ mod tests {
         );
         assert_eq!(above, [128; 9]);
         assert_eq!(left, [128; 9]);
+    }
+
+    /// Reference sample gathering equals the per-sample substitution process
+    /// of §8.4.4.2.2 for random and for realistic availability patterns,
+    /// aligned and unaligned origins, and blocks hanging over the picture edge.
+    #[test]
+    fn gather_intra_refs_matches_per_sample_substitution() {
+        let mut state = 0xd1b5_4a32_d192_ed03u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..20_000 {
+            let n = 4usize << (next() % 4);
+            let (cell_w, cell_h) = [(4, 4), (2, 2), (2, 4), (1, 1)][(next() % 4) as usize];
+            let width = 8 + (next() % 90) as usize;
+            let height = 8 + (next() % 90) as usize;
+            let aligned = next() % 4 != 0;
+            let mut origin = |limit: usize, cell: usize| {
+                let v = (next() % limit as u64) as usize;
+                if aligned { v / cell * cell } else { v }
+            };
+            let (x0, y0) = (origin(width, cell_w), origin(height, cell_h));
+            let plane = Plane::owned((0..width * height).map(|_| next() as u16).collect());
+            let grid_w = width.div_ceil(cell_w);
+            let cells = grid_w * height.div_ceil(cell_h);
+            let pattern = next() % 5;
+            let cut = (next() % (cells as u64 + 1)) as usize;
+            let coded: Vec<bool> = (0..cells)
+                .map(|cell| match pattern {
+                    0 => next() % 2 == 0,
+                    1 => next() % 8 != 0,
+                    2 => true,
+                    3 => false,
+                    // Everything before some cell in raster order.
+                    _ => cell < cut,
+                })
+                .collect();
+            let available = |x: usize, y: usize| coded[(y / cell_h) * grid_w + x / cell_w];
+
+            // One sample at a time, in substitution order: up the left edge,
+            // the corner, then along the top.
+            let sample = |x: Option<usize>, y: Option<usize>| -> Option<u16> {
+                let (x, y) = (x?, y?);
+                (x < width && y < height && available(x, y)).then(|| plane[y * width + x])
+            };
+            let mut scan: Vec<Option<u16>> = (0..2 * n)
+                .rev()
+                .map(|i| sample(x0.checked_sub(1), Some(y0 + i)))
+                .collect();
+            scan.push(sample(x0.checked_sub(1), y0.checked_sub(1)));
+            scan.extend((0..2 * n).map(|i| sample(Some(x0 + i), y0.checked_sub(1))));
+            let neutral = 512;
+            let mut carry = scan.iter().flatten().next().copied().unwrap_or(neutral);
+            let filled: Vec<u16> = scan
+                .iter()
+                .map(|s| {
+                    carry = s.unwrap_or(carry);
+                    carry
+                })
+                .collect();
+            let corner = filled[2 * n];
+            let mut expected_left = vec![corner];
+            expected_left.extend(filled[..2 * n].iter().rev());
+            let mut expected_above = vec![corner];
+            expected_above.extend(&filled[2 * n + 1..]);
+
+            let mut above = vec![0xaaaa; 2 * n + 1];
+            let mut left = vec![0xaaaa; 2 * n + 1];
+            gather_intra_refs(
+                &plane,
+                (width, height),
+                (x0, y0),
+                (cell_w, cell_h),
+                &mut above,
+                &mut left,
+                neutral,
+                available,
+            );
+            let case = format!(
+                "round {round}: n {n} at ({x0},{y0}) in {width}x{height}, cell {cell_w}x{cell_h}, pattern {pattern}"
+            );
+            assert_eq!(left, expected_left, "left, {case}");
+            assert_eq!(above, expected_above, "above, {case}");
+        }
     }
 
     // Build a slice-header prefix: 2-byte NAL header, first_slice flag,
@@ -8247,7 +8447,7 @@ mod tests {
 
     #[test]
     fn plane_prediction_load_copies_rows_and_zero_pads_edges() {
-        let plane: Vec<u16> = (0..20).collect();
+        let plane = Plane::owned((0..20).collect());
 
         let mut full = [u16::MAX; 9];
         load_plane_block_clipped(&plane, 5, 5, 4, 1, 1, 3, &mut full);
@@ -8267,10 +8467,10 @@ mod tests {
         // already belongs to slice 1, then pre-tag the right CTB for slice 2.
         // Intra PU mode derivation inside that CTB must see owner 2 even though
         // no CU has been marked decoded yet.
-        let mut owners = vec![1u16; 8 * 4];
+        let mut owners = Plane::owned(vec![1u16; 8 * 4]);
         fill_slice_owner_rect(&mut owners, 8, 4, 16, 0, 16, 16, 2);
 
-        for row in owners.chunks_exact(8) {
+        for row in owners.whole().chunks_exact(8) {
             assert_eq!(&row[..4], &[1, 1, 1, 1]);
             assert_eq!(&row[4..], &[2, 2, 2, 2]);
         }

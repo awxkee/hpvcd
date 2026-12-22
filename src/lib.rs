@@ -1607,12 +1607,55 @@ fn decode_hevc_item_with<O: StillPictureOutput>(
     } else {
         false
     };
-    if !ran_wavefront {
+    // The segments of an intra picture are decoded at the same time, where
+    // the picture allows that; this covers every segment of the picture.
+    let ran_slices = match pool {
+        Some(pool)
+            if !ran_wavefront
+                && pool.threads() > 1
+                && slices
+                    .iter()
+                    .skip(1)
+                    .all(|slice| !slice.hdr.first_slice_in_pic)
+                && decode::may_decode_segments_in_parallel(
+                    slices.iter().map(|slice| &slice.hdr),
+                    pps,
+                ) =>
+        {
+            let mut segments = Vec::with_capacity(slices.len());
+            segments.push(decode::SliceSegment {
+                hdr: &first.hdr,
+                cabac: first_cabac,
+                sub_starts: first_sub_starts.clone(),
+            });
+            for slice in slices.iter().skip(1) {
+                let sub_starts = if slice.hdr.entry_points.is_empty() {
+                    Vec::new()
+                } else {
+                    wpp::substream_starts_rbsp_rel(
+                        &slice.offsets,
+                        slice.hdr.cabac_offset,
+                        &slice.hdr.entry_points,
+                        slice.rbsp.len(),
+                    )
+                };
+                segments.push(decode::SliceSegment {
+                    hdr: &slice.hdr,
+                    cabac: &slice.rbsp[slice.hdr.cabac_offset.min(slice.rbsp.len())..],
+                    sub_starts,
+                });
+            }
+            decoder.try_decode_segments_in_parallel(&segments, pool)?
+        }
+        _ => false,
+    };
+    if !ran_wavefront && !ran_slices {
         let starts = (!first_sub_starts.is_empty()).then_some(first_sub_starts.as_slice());
-        decoder.decode_slice_ctx(first.hdr.slice_segment_address, starts)?;
+        decoder.decode_slice_ctx_with(first.hdr.slice_segment_address, starts, pool)?;
     }
 
-    for segment in slices.iter().skip(1) {
+    let later_segments = if ran_slices { &[][..] } else { &slices[1..] };
+    for segment in later_segments {
         if segment.hdr.first_slice_in_pic {
             return Err(DecodeError::Bitstream(
                 "HEIF image item contains more than one coded picture".into(),
@@ -1633,7 +1676,7 @@ fn decode_hevc_item_with<O: StillPictureOutput>(
             )
         };
         let cabac = &segment.rbsp[segment.hdr.cabac_offset.min(segment.rbsp.len())..];
-        decoder.decode_segment(cabac, &segment.hdr, &sub_starts)?;
+        decoder.decode_segment(cabac, &segment.hdr, &sub_starts, pool)?;
     }
 
     // Keep the still-image path bit-identical to VideoDecoder. The parallel
