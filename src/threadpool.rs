@@ -28,7 +28,6 @@
  */
 
 use std::any::Any;
-use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut, Range};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -36,20 +35,37 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
+/// A buffer whose disjoint regions are lent to several threads at once.
+///
+/// A region is made from a pointer to the elements taken once, in `new`. The
+/// threads borrowing different regions then share no reference at all: not
+/// to the elements, and not to the vector that owns them either.
+///
+/// The regions lent out at any one time are recorded, and a borrow that
+/// overlaps one of them panics, in every build. That costs a lock for each
+/// borrow, which is one band of a picture, not one sample.
 pub(crate) struct DisjointMut<T> {
-    inner: UnsafeCell<Vec<T>>,
-    #[cfg(debug_assertions)]
+    /// Owns the elements. Not touched between `new` and `into_inner`.
+    buf: Vec<T>,
+    /// `buf`'s elements; moving `buf` leaves them where they are.
+    ptr: *mut T,
+    len: usize,
+    /// The regions lent out now.
     borrows: Mutex<Vec<Range<usize>>>,
 }
 
+// SAFETY: the pointer is to elements the wrapper owns, and `slice_mut` hands
+// out regions of them only while they overlap no other region lent out, so
+// threads never share an element.
 unsafe impl<T: Send> Sync for DisjointMut<T> {}
 unsafe impl<T: Send> Send for DisjointMut<T> {}
 
 impl<T> DisjointMut<T> {
-    pub(crate) fn new(v: Vec<T>) -> Self {
+    pub(crate) fn new(mut v: Vec<T>) -> Self {
         DisjointMut {
-            inner: UnsafeCell::new(v),
-            #[cfg(debug_assertions)]
+            ptr: v.as_mut_ptr(),
+            len: v.len(),
+            buf: v,
             borrows: Mutex::new(Vec::new()),
         }
     }
@@ -57,71 +73,63 @@ impl<T> DisjointMut<T> {
     /// Number of elements in the underlying buffer.
     #[allow(dead_code)]
     pub(crate) fn len(&self) -> usize {
-        // SAFETY: reading the length does not alias any element storage.
-        unsafe { (*self.inner.get()).len() }
+        self.len
     }
 
-    /// Borrow `range` as `&mut [T]`.
+    /// Borrow `range` as `&mut [T]`, until the guard is dropped.
+    ///
+    /// # Panics
+    ///
+    /// If `range` is out of bounds, or overlaps a region that is lent out.
     pub(crate) fn slice_mut(&self, range: Range<usize>) -> DisjointMutGuard<'_, T> {
-        // SAFETY: bounds are validated here; the disjointness of `range` against
-        // other live borrows is the caller's contract (checked below in debug).
-        let vec = unsafe { &mut *self.inner.get() };
         assert!(
-            range.end <= vec.len() && range.start <= range.end,
+            range.end <= self.len && range.start <= range.end,
             "DisjointMut::slice_mut range {range:?} out of bounds (len {})",
-            vec.len()
+            self.len
         );
 
-        #[cfg(debug_assertions)]
-        {
-            // Determine overlap while holding the lock, but drop the guard
-            // *before* asserting so a panic never poisons the mutex (which would
-            // in turn make the guard's `Drop` panic during unwinding).
-            let conflict = {
-                let mut live = self.borrows.lock().unwrap_or_else(|p| p.into_inner());
-                let clash = live
-                    .iter()
-                    .find(|other| range.start < other.end && other.start < range.end)
-                    .cloned();
-                if clash.is_none() {
-                    live.push(range.clone());
-                }
-                clash
-            };
-            assert!(
-                conflict.is_none(),
-                "DisjointMut: overlapping borrow {range:?} vs live {:?}",
-                conflict.unwrap()
-            );
+        // Determine overlap while holding the lock, but drop the guard
+        // *before* asserting so a panic never poisons the mutex (which would
+        // in turn make the guard's `Drop` panic during unwinding).
+        let conflict = {
+            let mut live = self.borrows.lock().unwrap_or_else(|p| p.into_inner());
+            let clash = live
+                .iter()
+                .find(|other| range.start < other.end && other.start < range.end)
+                .cloned();
+            if clash.is_none() {
+                live.push(range.clone());
+            }
+            clash
+        };
+        if let Some(live) = conflict {
+            panic!("DisjointMut: overlapping borrow {range:?} vs live {live:?}");
         }
 
-        let ptr = vec.as_mut_ptr();
-        // SAFETY: `range` is in bounds and (by contract / debug check) disjoint
-        // from every other live borrow, so this `&mut` uniquely owns its region.
+        // SAFETY: `range` was checked above to be in bounds and to overlap no
+        // region lent out, and it stays recorded until the guard is dropped,
+        // so this `&mut` uniquely owns its region. Nothing else of the buffer
+        // is borrowed.
         let slice = unsafe {
-            std::slice::from_raw_parts_mut(ptr.add(range.start), range.end - range.start)
+            std::slice::from_raw_parts_mut(self.ptr.add(range.start), range.end - range.start)
         };
         DisjointMutGuard {
             slice,
-            #[cfg(debug_assertions)]
             parent: self,
-            #[cfg(debug_assertions)]
             range,
         }
     }
 
     /// Consume the wrapper and return the underlying buffer.
     pub(crate) fn into_inner(self) -> Vec<T> {
-        self.inner.into_inner()
+        self.buf
     }
 }
 
 /// RAII guard for a borrowed region of a [`DisjointMut`].
 pub(crate) struct DisjointMutGuard<'a, T> {
     slice: &'a mut [T],
-    #[cfg(debug_assertions)]
     parent: &'a DisjointMut<T>,
-    #[cfg(debug_assertions)]
     range: Range<usize>,
 }
 
@@ -138,7 +146,6 @@ impl<T> DerefMut for DisjointMutGuard<'_, T> {
     }
 }
 
-#[cfg(debug_assertions)]
 impl<T> Drop for DisjointMutGuard<'_, T> {
     fn drop(&mut self) {
         // Recover from poisoning: even if another borrow panicked, we must not
@@ -229,11 +236,11 @@ struct Shared {
     deques: Vec<Deque>,
     /// Overflow / external submissions land here and are drained by any worker.
     injector: Mutex<VecDeque<Job>>,
-    /// Number of jobs not yet finished across all queues, for `wait_idle`.
-    pending: AtomicUsize,
     /// Number of jobs sitting in queues (not yet picked up); workers sleep on 0.
     queued: AtomicUsize,
-    /// Signaled when new work arrives or a job completes.
+    /// Signaled when new work arrives. A job that completes signals nobody
+    /// here: the scope it belongs to has a condition variable of its own, and
+    /// waking the idle workers at that point only had them contend for `lock`.
     cvar: Condvar,
     /// Paired with `cvar`; guards the "there might be work / progress" signal.
     lock: Mutex<()>,
@@ -280,14 +287,6 @@ impl Shared {
         let _g = self.lock.lock().unwrap();
         self.cvar.notify_all();
     }
-
-    fn finish_one(&self) {
-        // Release ordering pairs with the Acquire load in `wait_idle`.
-        if self.pending.fetch_sub(1, Ordering::Release) == 1 {
-            let _g = self.lock.lock().unwrap();
-            self.cvar.notify_all();
-        }
-    }
 }
 
 /// `false` where the platform cannot start threads: WebAssembly built without
@@ -321,7 +320,6 @@ impl ThreadPool {
         let shared = Arc::new(Shared {
             deques,
             injector: Mutex::new(VecDeque::new()),
-            pending: AtomicUsize::new(0),
             queued: AtomicUsize::new(0),
             cvar: Condvar::new(),
             lock: Mutex::new(()),
@@ -361,7 +359,6 @@ impl ThreadPool {
 
     /// Submit a `'static` job onto the least-recently-fed worker's deque.
     fn submit(&self, job: Job) {
-        self.shared.pending.fetch_add(1, Ordering::Relaxed);
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
         let n = self.shared.deques.len();
         let idx = self.round_robin.fetch_add(1, Ordering::Relaxed) % n;
@@ -414,14 +411,12 @@ fn worker_loop(shared: Arc<Shared>, id: usize) {
     loop {
         if let Some(job) = shared.find_job(id) {
             job();
-            shared.finish_one();
             continue;
         }
         if shared.shutdown.load(Ordering::SeqCst) {
             // Drain anything that raced in before shutting down.
             if let Some(job) = shared.find_job(id) {
                 job();
-                shared.finish_one();
                 continue;
             }
             break;
@@ -524,7 +519,6 @@ impl<'scope> Scope<'scope> {
             // and the waiter make progress in parallel.
             if let Some(job) = self.pool.shared.find_job(external) {
                 job();
-                self.pool.shared.finish_one();
                 continue;
             }
             // No stealable job right now. Decide whether to return or block,
@@ -547,6 +541,59 @@ impl<'scope> Scope<'scope> {
 
 /// Run `body(i)` for every `i` in `0..count`, distributing indices across the
 /// pool and joining before returning. `body` may borrow stack data.
+/// Luma samples a picture should have for each thread that filters it.
+///
+/// A deblocking or SAO pass over a band of a small picture is so short that
+/// waking a thread for it costs more than the thread takes off the pass.
+/// Measured on 12 CPUs with a pool of 12: the filters of an 832x480 picture
+/// were fastest on 3 to 6 threads, making the whole decode up to 7% faster
+/// than on all 12, and those of 1280x720 on 6 to 8, up to 6% faster.
+const LUMA_SAMPLES_PER_FILTER_WORKER: usize = 1 << 17;
+
+/// How many threads are worth putting to the loop filters of one picture of
+/// `luma_samples`, counting the thread that asks: at least two, and at most
+/// that thread and every thread of `pool`.
+pub(crate) fn filter_workers(pool: &ThreadPool, luma_samples: usize) -> usize {
+    luma_samples
+        .div_ceil(LUMA_SAMPLES_PER_FILTER_WORKER)
+        .max(2)
+        .min(pool.threads() + 1)
+}
+
+/// Run `body` for every index below `count` on at most `width` threads, the
+/// calling one among them.
+///
+/// Each takes its indices from a shared counter, so the pool wakes one thread
+/// fewer than `width`, however many indices there are.
+pub(crate) fn parallel_for_width<F>(pool: &ThreadPool, width: usize, count: usize, body: F)
+where
+    F: Fn(usize) + Send + Sync,
+{
+    let runners = width.min(count);
+    if runners <= 1 || pool.threads() == 1 {
+        for i in 0..count {
+            body(i);
+        }
+        return;
+    }
+    let next = AtomicUsize::new(0);
+    let run = || {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                break;
+            }
+            body(i);
+        }
+    };
+    pool.scope(|s| {
+        for _ in 1..runners {
+            s.spawn(run);
+        }
+        run();
+    });
+}
+
 pub(crate) fn parallel_for<F>(pool: &ThreadPool, count: usize, body: F)
 where
     F: Fn(usize) + Send + Sync,
@@ -590,11 +637,18 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "overlapping borrow")]
-    #[cfg(debug_assertions)]
     fn overlapping_borrow_panics() {
         let dm = DisjointMut::new(vec![0u8; 8]);
         let _a = dm.slice_mut(0..5);
         let _b = dm.slice_mut(3..8); // overlaps [3,5)
+    }
+
+    #[test]
+    fn a_region_can_be_borrowed_again_once_its_guard_is_dropped() {
+        let dm = DisjointMut::new(vec![0u8; 8]);
+        dm.slice_mut(0..5).fill(1);
+        dm.slice_mut(3..8).fill(2);
+        assert_eq!(dm.into_inner(), vec![1, 1, 1, 2, 2, 2, 2, 2]);
     }
 
     #[test]

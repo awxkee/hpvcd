@@ -32,6 +32,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+use crate::plane::BlockMut;
 use crate::reconstruct::{
     add_residual_into_scalar, add_residual_into_scalar16, can_reconstruct_full_block,
     narrow_i32_to_i16_scalar, sample_max,
@@ -149,8 +150,7 @@ fn add_clip_row_sse41(dst: &mut [u16], pred: &[u16], res: &[i32], n: usize, max:
 #[inline]
 #[target_feature(enable = "sse4.1")]
 fn add_residual_into_sse41_impl(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
@@ -168,33 +168,27 @@ fn add_residual_into_sse41_impl(
     };
     let max = _mm_set1_epi32(sample_max(bit_depth));
 
-    let dst_rows = dst.chunks_mut(stride).take(n);
+    let dst_rows = dst.rows();
     let pred_rows = pred.chunks_exact(n);
     let res_rows = res.chunks_exact(n);
     for ((dst_row, pred_row), res_row) in dst_rows.zip(pred_rows).zip(res_rows) {
-        add_clip_row_sse41(&mut dst_row[..n], pred_row, res_row, n, max);
+        add_clip_row_sse41(dst_row, pred_row, res_row, n, max);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_sse41(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    if !supported_n(n)
-        || !can_reconstruct_full_block(dst, stride, pred, res, n, valid_w, valid_h, bit_depth)
-    {
-        add_residual_into_scalar(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+    if !supported_n(n) || !can_reconstruct_full_block(dst, pred, res, n, bit_depth) {
+        add_residual_into_scalar(dst, pred, res, n, bit_depth);
         return;
     }
 
-    unsafe { add_residual_into_sse41_impl(dst, stride, pred, res, n, bit_depth) }
+    unsafe { add_residual_into_sse41_impl(dst, pred, res, n, bit_depth) }
 }
 
 // 8-bit i16-residual path: saturating i16 adds, 8 px per op.
@@ -256,8 +250,7 @@ fn add_clip_row_sse41_16(dst: &mut [u16], pred: &[u16], res: &[i16], n: usize, m
 #[inline]
 #[target_feature(enable = "sse4.1")]
 fn add_residual_into_sse41_impl_16(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
@@ -274,33 +267,29 @@ fn add_residual_into_sse41_impl_16(
         return;
     };
     let max = _mm_set1_epi16(sample_max(bit_depth) as i16);
-    let dst_rows = dst.chunks_mut(stride).take(n);
+    let dst_rows = dst.rows();
     let pred_rows = pred.chunks_exact(n);
     let res_rows = res.chunks_exact(n);
     for ((dst_row, pred_row), res_row) in dst_rows.zip(pred_rows).zip(res_rows) {
-        add_clip_row_sse41_16(&mut dst_row[..n], pred_row, res_row, n, max);
+        add_clip_row_sse41_16(dst_row, pred_row, res_row, n, max);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_sse41_16(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
     if !supported_n(n)
         || sample_max(bit_depth) > 32767
-        || !can_reconstruct_full_block(dst, stride, pred, res, n, valid_w, valid_h, bit_depth)
+        || !can_reconstruct_full_block(dst, pred, res, n, bit_depth)
     {
-        add_residual_into_scalar16(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+        add_residual_into_scalar16(dst, pred, res, n, bit_depth);
         return;
     }
-    unsafe { add_residual_into_sse41_impl_16(dst, stride, pred, res, n, bit_depth) }
+    unsafe { add_residual_into_sse41_impl_16(dst, pred, res, n, bit_depth) }
 }
 
 #[inline]

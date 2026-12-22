@@ -1257,8 +1257,17 @@ impl VideoDecoder {
         } else {
             false
         };
-        if !ran_wavefront {
-            d.decode_slice_ctx(hdr0.slice_segment_address, starts0)?;
+        // The segments of an intra picture are decoded at the same time, where
+        // the picture allows that; this covers every segment of the picture.
+        let ran_slices = !ran_wavefront
+            && segs.len() > 1
+            && hdr0.slice_type == crate::inter::SLICE_I
+            && self.pool.threads() > 1
+            && decode_slices_in_parallel(
+                &mut d, &segs, &hdr0, cabac0, &sub0, &sps, &pps, &self.pool,
+            )?;
+        if !ran_wavefront && !ran_slices {
+            d.decode_slice_ctx_with(hdr0.slice_segment_address, starts0, Some(&self.pool))?;
         }
 
         // Track the most recent *independent* segment header. A dependent slice
@@ -1271,7 +1280,8 @@ impl VideoDecoder {
         let mut last_indep = hdr0.clone();
         // Decode any remaining segments of the same picture into the same
         // decoder (accumulating the reconstructed planes and motion field).
-        for segment in segs.iter().skip(1) {
+        let later_segments = if ran_slices { &[][..] } else { &segs[1..] };
+        for segment in later_segments {
             let seg_rbsp = &segment.rbsp;
             let seg_bytes = &segment.source;
             let mut hdr = parse_slice_header_full(seg_rbsp, &sps, &pps, segment.nal_type.get())?;
@@ -1323,7 +1333,7 @@ impl VideoDecoder {
                 )
             };
             let cabac = &seg_rbsp[hdr.cabac_offset.min(seg_rbsp.len())..];
-            d.decode_segment(cabac, &hdr, &sub)?;
+            d.decode_segment(cabac, &hdr, &sub, Some(&self.pool))?;
         }
 
         // Deblock/SAO once the whole picture is reconstructed, then store it.
@@ -1397,6 +1407,62 @@ impl VideoDecoder {
 /// these as placeholders for a dependent segment because they are not coded in
 /// its header; without this a dependent P/B segment would decode as an I segment
 /// with no weighted prediction and no temporal-MVP / collocated state.
+/// Decode every slice segment of an intra picture, `segs`, on the threads of
+/// `pool`, where the picture allows it: see
+/// [`FullDecoder::try_decode_segments_in_parallel`]. `decoder` is the one built
+/// for the first segment, whose header, CABAC payload and sub-stream offsets
+/// are `hdr0`, `cabac0` and `sub0`. Returns `Ok(false)` with nothing decoded if
+/// the segments have to be decoded one after another.
+#[allow(clippy::too_many_arguments)]
+fn decode_slices_in_parallel(
+    decoder: &mut FullDecoder,
+    segs: &[SliceSegmentNal],
+    hdr0: &SliceHeader,
+    cabac0: &[u8],
+    sub0: &[usize],
+    sps: &Sps,
+    pps: &Pps,
+    pool: &crate::threadpool::ThreadPool,
+) -> Result<bool, DecodeError> {
+    // A header that does not parse is left to the serial path to report, once
+    // it has decoded the segments before it.
+    let mut headers = Vec::with_capacity(segs.len().saturating_sub(1));
+    for segment in segs.iter().skip(1) {
+        match parse_slice_header_full(&segment.rbsp, sps, pps, segment.nal_type.get()) {
+            Ok(hdr) if !hdr.first_slice_in_pic => headers.push(hdr),
+            _ => return Ok(false),
+        }
+    }
+    if !crate::decode::may_decode_segments_in_parallel(std::iter::once(hdr0).chain(&headers), pps) {
+        return Ok(false);
+    }
+    let mut segments = Vec::with_capacity(segs.len());
+    segments.push(crate::decode::SliceSegment {
+        hdr: hdr0,
+        cabac: cabac0,
+        sub_starts: sub0.to_vec(),
+    });
+    for (segment, hdr) in segs.iter().skip(1).zip(&headers) {
+        let sub_starts = if hdr.entry_points.is_empty() {
+            Vec::new()
+        } else {
+            let offsets = crate::bitreader::RbspOffsetMap::from_nal(&segment.source);
+            crate::wpp::substream_starts_rbsp_rel(
+                &offsets,
+                hdr.cabac_offset,
+                &hdr.entry_points,
+                segment.rbsp.len(),
+            )
+        };
+        segments.push(crate::decode::SliceSegment {
+            hdr,
+            cabac: &segment.rbsp[hdr.cabac_offset.min(segment.rbsp.len())..],
+            sub_starts,
+        });
+    }
+    decoder.try_decode_segments_in_parallel(&segments, pool)
+}
+
 fn merge_dependent_header(dep: &mut SliceHeader, indep: &SliceHeader) {
     dep.slice_type = indep.slice_type;
     dep.slice_qp = indep.slice_qp;

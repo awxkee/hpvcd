@@ -84,15 +84,15 @@ fn main() {
         .unwrap(),
     );
     img.save("./out.jpg").unwrap();
-
-    let bytes1 = fs::read("./assets/ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2.bit").unwrap();
-    let decoded = hpvcd::decode_hevc(&bytes1).unwrap();
-    let rgb_image = decoded[0].to_rgb8();
-    let iamge = RgbImage::from_vec(
-        decoded[0].width() as u32,
-        decoded[0].height() as u32,
-        rgb_image.to_vec(),
-    )
-    .unwrap();
-    iamge.save("./out_v.jpg").unwrap();
+    //
+    // let bytes1 = fs::read("./assets/ADJUST_IPRED_ANGLE_A_RExt_Mitsubishi_2.bit").unwrap();
+    // let decoded = hpvcd::decode_hevc(&bytes1).unwrap();
+    // let rgb_image = decoded[0].to_rgb8();
+    // let iamge = RgbImage::from_vec(
+    //     decoded[0].width() as u32,
+    //     decoded[0].height() as u32,
+    //     rgb_image.to_vec(),
+    // )
+    // .unwrap();
+    // iamge.save("./out_v.jpg").unwrap();
 }

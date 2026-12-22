@@ -470,18 +470,21 @@ pub(crate) fn scan_pos_inv(x: usize, y: usize, size: usize, _transpose: bool) ->
 /// Chroma is written only at sampled geometric positions for 4:2:0 / 4:2:2
 /// (`sub[c]` = subsampling; 4:4:4 uses (1,1)).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reconstruct(
+pub(crate) fn reconstruct<P>(
     cu: &PaletteCu,
     size: usize,
     num_comps: usize,
-    planes: [&mut [u16]; MAX_COMPONENTS],
+    planes: [&mut P; MAX_COMPONENTS],
     strides: [usize; MAX_COMPONENTS],
     dims: [(usize, usize); MAX_COMPONENTS],
     origins: [(usize, usize); MAX_COMPONENTS],
     sub: [(usize, usize); MAX_COMPONENTS],
-) {
-    let [p0, p1, p2] = planes;
-    let plist: [&mut [u16]; MAX_COMPONENTS] = [p0, p1, p2];
+) where
+    P: std::ops::IndexMut<usize, Output = u16> + ?Sized,
+{
+    // The planes are written one sample at a time: no more of them is
+    // borrowed than the sample.
+    let plist = planes;
 
     // H.265 §8.4.4.2.7 applies palette_transpose_flag at reconstruction, not
     // while parsing the fixed traverse scan. Iterate each component's output

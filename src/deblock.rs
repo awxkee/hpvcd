@@ -29,7 +29,7 @@
 
 use crate::decode::{SliceDeblock, qpc};
 use crate::exec::ExecContext;
-use crate::threadpool::{DisjointMut, ThreadPool, parallel_for};
+use crate::threadpool::{DisjointMut, ThreadPool, filter_workers, parallel_for_width};
 
 #[rustfmt::skip]
 static BETA: [i32; 52] = [
@@ -1108,6 +1108,7 @@ pub(crate) fn apply_deblocking(
     let ctb = 1usize << ctx.log2_ctb;
     let w = ctx.w;
     let cw = ctx.cw;
+    let width = pool.map_or(1, |pool| filter_workers(pool, ctx.w * ctx.h));
     let suppress = suppression_active(ctx);
     if suppress {
         // Every pass restores exempt samples from the same input picture.
@@ -1123,7 +1124,7 @@ pub(crate) fn apply_deblocking(
             ctb_bands(&mut scratch.bands, ctx.h, ctb);
             let bands = &scratch.bands;
             let y_dm = DisjointMut::new(std::mem::take(&mut y));
-            parallel_for(pool, bands.len(), |bi| {
+            parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut band = y_dm.slice_mut(r0 * w..r1 * w);
                 luma_vertical(ctx, &mut band, r0, r1);
@@ -1143,7 +1144,7 @@ pub(crate) fn apply_deblocking(
             horiz_bands(&mut scratch.bands, ctx.h, ctb);
             let bands = &scratch.bands;
             let y_dm = DisjointMut::new(std::mem::take(&mut y));
-            parallel_for(pool, bands.len(), |bi| {
+            parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut band = y_dm.slice_mut(r0 * w..r1 * w);
                 luma_horizontal(ctx, &mut band, r0, r1);
@@ -1166,7 +1167,7 @@ pub(crate) fn apply_deblocking(
             let bands = &scratch.bands;
             let cb_dm = DisjointMut::new(std::mem::take(&mut cb));
             let cr_dm = DisjointMut::new(std::mem::take(&mut cr));
-            parallel_for(pool, bands.len(), |bi| {
+            parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut cbb = cb_dm.slice_mut(r0 * cw..r1 * cw);
                 let mut crb = cr_dm.slice_mut(r0 * cw..r1 * cw);
@@ -1191,7 +1192,7 @@ pub(crate) fn apply_deblocking(
             let bands = &scratch.bands;
             let cb_dm = DisjointMut::new(std::mem::take(&mut cb));
             let cr_dm = DisjointMut::new(std::mem::take(&mut cr));
-            parallel_for(pool, bands.len(), |bi| {
+            parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut cbb = cb_dm.slice_mut(r0 * cw..r1 * cw);
                 let mut crb = cr_dm.slice_mut(r0 * cw..r1 * cw);

@@ -29,6 +29,7 @@
 
 use core::arch::x86_64::*;
 
+use crate::plane::BlockMut;
 use crate::reconstruct::{can_reconstruct_full_block, narrow_i32_to_i16_scalar, sample_max};
 
 #[inline(always)]
@@ -268,8 +269,7 @@ fn add_clip_row_avx2_16(dst: &mut [u16], pred: &[u16], res: &[i16], n: usize, ma
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_residual_into_avx2_impl(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
@@ -287,20 +287,19 @@ fn add_residual_into_avx2_impl(
     };
 
     let max = _mm256_set1_epi32(sample_max(bit_depth));
-    let dst_rows = dst.chunks_mut(stride).take(n);
+    let dst_rows = dst.rows();
     let pred_rows = pred.chunks_exact(n);
     let res_rows = res.chunks_exact(n);
 
     for ((dst_row, pred_row), res_row) in dst_rows.zip(pred_rows).zip(res_rows) {
-        add_clip_row_avx2(&mut dst_row[..n], pred_row, res_row, n, max);
+        add_clip_row_avx2(dst_row, pred_row, res_row, n, max);
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn add_residual_into_avx2_impl_16(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
@@ -318,54 +317,44 @@ fn add_residual_into_avx2_impl_16(
     };
 
     let max = _mm256_set1_epi16(sample_max(bit_depth) as i16);
-    let dst_rows = dst.chunks_mut(stride).take(n);
+    let dst_rows = dst.rows();
     let pred_rows = pred.chunks_exact(n);
     let res_rows = res.chunks_exact(n);
 
     for ((dst_row, pred_row), res_row) in dst_rows.zip(pred_rows).zip(res_rows) {
-        add_clip_row_avx2_16(&mut dst_row[..n], pred_row, res_row, n, max);
+        add_clip_row_avx2_16(dst_row, pred_row, res_row, n, max);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_avx2(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    if !supported_n(n)
-        || !can_reconstruct_full_block(dst, stride, pred, res, n, valid_w, valid_h, bit_depth)
-    {
+    if !supported_n(n) || !can_reconstruct_full_block(dst, pred, res, n, bit_depth) {
         return;
     }
 
-    unsafe { add_residual_into_avx2_impl(dst, stride, pred, res, n, bit_depth) }
+    unsafe { add_residual_into_avx2_impl(dst, pred, res, n, bit_depth) }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_avx2_16(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
     if !supported_n(n)
         || sample_max(bit_depth) > 32767
-        || !can_reconstruct_full_block(dst, stride, pred, res, n, valid_w, valid_h, bit_depth)
+        || !can_reconstruct_full_block(dst, pred, res, n, bit_depth)
     {
         return;
     }
 
-    unsafe { add_residual_into_avx2_impl_16(dst, stride, pred, res, n, bit_depth) }
+    unsafe { add_residual_into_avx2_impl_16(dst, pred, res, n, bit_depth) }
 }
 
 #[inline]

@@ -27,8 +27,13 @@
  * // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 
-pub(crate) type ReconstructFn = fn(&mut [u16], usize, &[u16], &[i32], usize, usize, usize, u8);
-pub(crate) type ReconstructFn16 = fn(&mut [u16], usize, &[u16], &[i16], usize, usize, usize, u8);
+use crate::plane::BlockMut;
+
+/// Add the residual `res` to the prediction `pred`, both `n`×`n` in rows of
+/// `n`, and write the clipped sum to `dst`: the part of the block that lies
+/// in the picture, at most `n`×`n`.
+pub(crate) type ReconstructFn = fn(&mut BlockMut<'_, u16>, &[u16], &[i32], usize, u8);
+pub(crate) type ReconstructFn16 = fn(&mut BlockMut<'_, u16>, &[u16], &[i16], usize, u8);
 pub(crate) type NarrowI32ToI16Fn = fn(&[i32], &mut [i16]);
 
 static RECONSTRUCT_ADD_CLIP: std::sync::OnceLock<ReconstructFn> = std::sync::OnceLock::new();
@@ -139,70 +144,41 @@ pub(crate) fn sample_max(bit_depth: u8) -> i32 {
     }
 }
 
-#[inline]
-pub(crate) fn has_full_dst(dst: &[u16], stride: usize, n: usize) -> bool {
-    if n == 0 || stride < n {
-        return false;
-    }
-    let Some(last_row) = n.checked_sub(1).and_then(|y| y.checked_mul(stride)) else {
-        return false;
-    };
-    let Some(end) = last_row.checked_add(n) else {
-        return false;
-    };
-    dst.len() >= end
-}
-
-#[allow(clippy::too_many_arguments)]
+/// Whether `dst` is the whole `n`×`n` block and the inputs hold it, so a
+/// kernel may process full rows without clipping.
 #[inline]
 pub(crate) fn can_reconstruct_full_block<R>(
-    dst: &[u16],
-    stride: usize,
+    dst: &BlockMut<'_, u16>,
     pred: &[u16],
     res: &[R],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) -> bool {
     let Some(n2) = n.checked_mul(n) else {
         return false;
     };
-    valid_w == n
-        && valid_h == n
-        && bit_depth != 0
-        && has_full_dst(dst, stride, n)
-        && pred.len() >= n2
-        && res.len() >= n2
+    dst.width() == n && dst.height() == n && bit_depth != 0 && pred.len() >= n2 && res.len() >= n2
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_scalar(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i32],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    add_residual_generic(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+    add_residual_generic(dst, pred, res, n, bit_depth);
 }
 
 /// i16-residual scalar reconstruct (8-bit depth path).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn add_residual_into_scalar16(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[i16],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    add_residual_generic(dst, stride, pred, res, n, valid_w, valid_h, bit_depth);
+    add_residual_generic(dst, pred, res, n, bit_depth);
 }
 
 /// Residual element: `i16` for 8-bit depth, `i32` for 10/12-bit.
@@ -222,52 +198,26 @@ impl Res for i16 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_residual_generic<R: Res>(
-    dst: &mut [u16],
-    stride: usize,
+    dst: &mut BlockMut<'_, u16>,
     pred: &[u16],
     res: &[R],
     n: usize,
-    valid_w: usize,
-    valid_h: usize,
     bit_depth: u8,
 ) {
-    if n == 0 || stride == 0 {
-        return;
-    }
-
     let Some(n2) = n.checked_mul(n) else {
         return;
     };
-    if pred.len() < n2 || res.len() < n2 {
+    if n == 0 || pred.len() < n2 || res.len() < n2 {
         return;
     }
-
-    let valid_w = valid_w.min(n).min(stride);
-    let valid_h = valid_h.min(n);
-    if valid_w == 0 || valid_h == 0 {
-        return;
-    }
-
+    let cols = dst.width().min(n);
     let max = sample_max(bit_depth);
-    let pred = &pred[..n2];
-    let res = &res[..n2];
-
-    for y in 0..valid_h {
-        let dst_off = y.saturating_mul(stride);
-        if dst_off >= dst.len() {
-            break;
-        }
-        let cols = valid_w.min(dst.len() - dst_off);
-        if cols == 0 {
-            break;
-        }
-        let row_off = y * n;
-        let dst_row = &mut dst[dst_off..dst_off + cols];
-        let pred_row = &pred[row_off..row_off + cols];
-        let res_row = &res[row_off..row_off + cols];
-        for ((dst, &pred), &res) in dst_row.iter_mut().zip(pred_row.iter()).zip(res_row.iter()) {
+    let pred_rows = pred[..n2].chunks_exact(n);
+    let res_rows = res[..n2].chunks_exact(n);
+    for ((dst_row, pred_row), res_row) in dst.rows().zip(pred_rows).zip(res_rows) {
+        let sums = pred_row[..cols].iter().zip(res_row[..cols].iter());
+        for (dst, (&pred, &res)) in dst_row[..cols].iter_mut().zip(sums) {
             *dst = (pred as i32 + res.widen()).clamp(0, max) as u16;
         }
     }
@@ -276,6 +226,86 @@ fn add_residual_generic<R: Res>(
 #[cfg(test)]
 mod tests {
     use super::narrow_i32_to_i16_scalar;
+    use super::{
+        BlockMut, add_residual_into_scalar, add_residual_into_scalar16,
+        resolve_reconstruct_add_clip, resolve_reconstruct_add_clip16,
+    };
+
+    /// The kernels chosen for this machine write the same samples as the
+    /// scalar ones, and nothing outside the block.
+    #[test]
+    fn residual_kernels_match_scalar_and_stay_in_the_block() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for n in [2usize, 4, 8, 16, 32] {
+            for bit_depth in [8u8, 10, 12] {
+                // The whole block, and one cut off by the picture edge.
+                for (width, height) in [(n, n), (n - 1, n), (n, n - 1)] {
+                    let max = (1u32 << bit_depth) - 1;
+                    let pred: Vec<u16> = (0..n * n).map(|_| (next() as u32 & max) as u16).collect();
+                    let res: Vec<i32> = (0..n * n)
+                        .map(|_| (next() % (4 * max as u64 + 1)) as i32 - 2 * max as i32)
+                        .collect();
+                    let res16: Vec<i16> =
+                        res.iter().map(|&r| r.clamp(-32768, 32767) as i16).collect();
+                    let res_narrow: Vec<i32> = res16.iter().map(|&r| i32::from(r)).collect();
+                    let stride = n + 3;
+                    let blank = vec![0xaaaau16; stride * n];
+
+                    let mut expected = blank.clone();
+                    for y in 0..height {
+                        for x in 0..width {
+                            let sum = i32::from(pred[y * n + x]) + res[y * n + x];
+                            expected[y * stride + x] = sum.clamp(0, max as i32) as u16;
+                        }
+                    }
+                    let mut expected16 = blank.clone();
+                    for y in 0..height {
+                        for x in 0..width {
+                            let sum = i32::from(pred[y * n + x]) + res_narrow[y * n + x];
+                            expected16[y * stride + x] = sum.clamp(0, max as i32) as u16;
+                        }
+                    }
+
+                    let what = format!("n {n}, depth {bit_depth}, block {width}x{height}");
+                    let run = |kernel: super::ReconstructFn| {
+                        let mut out = blank.clone();
+                        let mut dst =
+                            BlockMut::of_slice(&mut out, stride, (width, height)).unwrap();
+                        kernel(&mut dst, &pred, &res, n, bit_depth);
+                        out
+                    };
+                    let run16 = |kernel: super::ReconstructFn16| {
+                        let mut out = blank.clone();
+                        let mut dst =
+                            BlockMut::of_slice(&mut out, stride, (width, height)).unwrap();
+                        kernel(&mut dst, &pred, &res16, n, bit_depth);
+                        out
+                    };
+                    assert_eq!(run(add_residual_into_scalar), expected, "scalar, {what}");
+                    assert_eq!(
+                        run16(add_residual_into_scalar16),
+                        expected16,
+                        "scalar16, {what}"
+                    );
+                    // The decoder gives a kernel whole blocks only.
+                    if (width, height) == (n, n) {
+                        assert_eq!(run(resolve_reconstruct_add_clip()), expected, "{what}");
+                        assert_eq!(
+                            run16(resolve_reconstruct_add_clip16()),
+                            expected16,
+                            "16, {what}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn narrow_i32_to_i16_saturates_and_preserves_order() {

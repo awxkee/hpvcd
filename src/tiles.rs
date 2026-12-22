@@ -33,6 +33,31 @@
 
 use crate::config::Pps;
 
+/// The luma samples one tile covers: `x0 <= x < x1` and `y0 <= y < y1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TileArea {
+    x0: usize,
+    x1: usize,
+    y0: usize,
+    y1: usize,
+}
+
+impl TileArea {
+    /// The area of a picture that is not divided into tiles.
+    pub(crate) const WHOLE_PICTURE: TileArea = TileArea {
+        x0: 0,
+        x1: usize::MAX,
+        y0: 0,
+        y1: usize::MAX,
+    };
+
+    /// Whether luma sample `(x, y)` is in the tile.
+    #[inline]
+    pub(crate) fn contains(&self, x: usize, y: usize) -> bool {
+        (self.x0..self.x1).contains(&x) && (self.y0..self.y1).contains(&y)
+    }
+}
+
 /// Resolved tile geometry for one picture. All addresses are CTB raster (RS) or
 /// tile-scan (TS) indices in `0..pic_size_in_ctbs`.
 #[derive(Debug, Clone)]
@@ -182,6 +207,26 @@ impl TileGrid {
     #[inline]
     pub(crate) fn tile_id_at(&self, cx: usize, cy: usize) -> usize {
         self.row_of(cy) * self.cols + self.col_of(cx)
+    }
+
+    /// Luma samples of the tile that holds the CTB at grid position
+    /// `(cx, cy)`, for CTBs of `1 << log2_ctb` samples. A sample is in that
+    /// area exactly when [`TileGrid::tile_id_at`] gives its CTB the same tile;
+    /// testing the area takes four comparisons instead of two walks of the
+    /// boundary lists.
+    #[inline]
+    pub(crate) fn tile_area_at(&self, cx: usize, cy: usize, log2_ctb: u32) -> TileArea {
+        let (col, row) = (self.col_of(cx), self.row_of(cy));
+        // The last column and row take everything beyond their start, as
+        // `col_of` and `row_of` do.
+        let end =
+            |bounds: &[usize], i: usize| bounds.get(i + 1).map_or(usize::MAX, |&b| b << log2_ctb);
+        TileArea {
+            x0: self.col_bd.get(col).map_or(0, |&b| b << log2_ctb),
+            x1: end(&self.col_bd, col),
+            y0: self.row_bd.get(row).map_or(0, |&b| b << log2_ctb),
+            y1: end(&self.row_bd, row),
+        }
     }
 
     /// Left CTB-column boundary of the tile containing CTB column `cx`.
@@ -397,5 +442,34 @@ mod tests {
         // The CTB at grid (2,0) starts tile col 1; (0,2) starts tile row 1.
         assert!(g.is_tile_start_rs(2)); // rs = 0*7 + 2
         assert!(g.is_tile_start_rs(2 * 7)); // rs = 2*7 + 0
+    }
+
+    #[test]
+    fn tile_area_agrees_with_tile_id() {
+        // 7×5 CTBs of 16 samples in 3×2 uneven tiles. Sample positions run one
+        // CTB past the picture on both axes, where the last column and row
+        // still claim the sample.
+        let p = pps_tiles(3, 2, false, vec![2, 3], vec![2]);
+        let g = TileGrid::from_pps(&p, 7, 5).unwrap();
+        let log2_ctb = 4;
+        for cy in 0..5 {
+            for cx in 0..7 {
+                let area = g.tile_area_at(cx, cy, log2_ctb);
+                let id = g.tile_id_at(cx, cy);
+                for y in (0..6 << log2_ctb).step_by(4) {
+                    for x in (0..8 << log2_ctb).step_by(4) {
+                        let same_tile = g.tile_id_at(x >> log2_ctb, y >> log2_ctb) == id;
+                        assert_eq!(
+                            area.contains(x, y),
+                            same_tile,
+                            "ctb ({cx}, {cy}), sample ({x}, {y})"
+                        );
+                        assert_eq!(area.contains(x + 3, y + 3), same_tile);
+                    }
+                }
+            }
+        }
+        assert!(TileArea::WHOLE_PICTURE.contains(0, 0));
+        assert!(TileArea::WHOLE_PICTURE.contains(1 << 20, 1 << 20));
     }
 }

@@ -860,7 +860,8 @@ pub(crate) fn apply_sao_parallel(
     let cb_dm = crate::threadpool::DisjointMut::new(cb);
     let cr_dm = crate::threadpool::DisjointMut::new(cr);
 
-    crate::threadpool::parallel_for(pool, rows, |ry| {
+    let width = crate::threadpool::filter_workers(pool, ctx.w * ctx.h);
+    crate::threadpool::parallel_for_width(pool, width, rows, |ry| {
         // Luma band: rows [ry*ctb, (ry+1)*ctb) clipped to h.
         let ly0 = ry * ctb;
         let ly1 = ((ry + 1) * ctb).min(ctx.h);
