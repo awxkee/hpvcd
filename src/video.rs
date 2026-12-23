@@ -1247,11 +1247,8 @@ impl VideoDecoder {
             )
         };
         let starts0 = (!sub0.is_empty()).then_some(sub0.as_slice());
-        // Try the parallel WPP wavefront first; it decodes the whole picture
-        // when eligible. It threads intra decode; P/B slices decode their CABAC
-        // serially but still get parallel deblock/SAO from `finish` below. (The
-        // RowFactory carries interstate so inter-WPP can be enabled once its
-        // cross-row motion hand-off is validated.)
+        // Wavefront workers share only the maps needed for intra decoding.
+        // P/B slices decode CABAC serially and still get parallel filters.
         let ran_wavefront = if segs.len() == 1 && hdr0.slice_type == crate::inter::SLICE_I {
             d.try_decode_wavefront(first_rbsp, first_bytes, &hdr0, &self.pool)?
         } else {

@@ -310,15 +310,14 @@ pub(crate) struct FullDecoder<'cab> {
     /// `decoded` or `slice_idx` maps other than this decoder's CTB decoding
     /// must call [`Self::split_maps_outdated`].
     split_retained: Option<Box<split::Retained>>,
-    /// Persistent deblocking schedules and PCM/TQB snapshots. Capacity is
-    /// reserved with the decoder worker so filtering never enters the allocator.
+    /// Deblocking schedules and on-demand PCM/TQB snapshots.
     deblock_scratch: crate::deblock::DeblockScratch,
     /// Cached strong_intra_smoothing (avoids env-var lookup per TU)
     strong_smoothing: bool,
 
     /// Current slice type (0=B, 1=P, 2=I).
     slice_type: u8,
-    /// Whether any independent slice in this picture can write inter motion.
+    /// A P/B slice has started and the inter-only maps are allocated.
     may_have_inter: bool,
     /// cabac_init_flag for the current slice (swaps P/B context init tables).
     cabac_init: bool,
@@ -472,7 +471,7 @@ impl FullDecoder<'static> {
         let log2_chroma_qp_offset = sps
             .log2_ctb
             .saturating_sub(pps.diff_cu_chroma_qp_offset_depth);
-        Ok(FullDecoder {
+        let mut decoder = FullDecoder {
             cab,
             ctx: qp,
             ictx,
@@ -517,21 +516,11 @@ impl FullDecoder<'static> {
             bs_h: crate::plane::Plane::owned(
                 try_vec![0u8; grid_w * grid_h, "deblock strength map"],
             ),
-            nz_coeff: crate::plane::Plane::owned(
-                try_vec![false; grid_w * grid_h, "decoder block map"],
-            ),
-            tu_edge_v: crate::plane::Plane::owned(
-                try_vec![false; grid_w * grid_h, "decoder block map"],
-            ),
-            tu_edge_h: crate::plane::Plane::owned(
-                try_vec![false; grid_w * grid_h, "decoder block map"],
-            ),
-            pu_edge_v: crate::plane::Plane::owned(
-                try_vec![false; grid_w * grid_h, "decoder block map"],
-            ),
-            pu_edge_h: crate::plane::Plane::owned(
-                try_vec![false; grid_w * grid_h, "decoder block map"],
-            ),
+            nz_coeff: Plane::default(),
+            tu_edge_v: Plane::default(),
+            tu_edge_h: Plane::default(),
+            pu_edge_v: Plane::default(),
+            pu_edge_h: Plane::default(),
             slice_idx: crate::plane::Plane::owned(
                 try_vec![0u16; grid_w * grid_h, "slice ownership map"],
             ),
@@ -609,26 +598,14 @@ impl FullDecoder<'static> {
             coeff_scratch: crate::cabac::CoeffScratch::new(box_array(0)),
             deferred: None,
             split_retained: None,
-            deblock_scratch: crate::deblock::DeblockScratch::new(
-                w * h,
-                cw * ch,
-                (h, ch),
-                log2_ctb,
-                sub_h,
-            ),
+            deblock_scratch: crate::deblock::DeblockScratch::new((h, ch), log2_ctb, sub_h),
             cur_tile: crate::tiles::TileArea::WHOLE_PICTURE,
             strong_smoothing: true,
             slice_type: hdr.slice_type,
-            may_have_inter: hdr.slice_type != crate::inter::SLICE_I,
+            may_have_inter: false,
             cabac_init: hdr.cabac_init,
             pred_weights: hdr.pred_weights.clone(),
-            // An all-intra picture never reads or writes its motion field, so
-            // the map is only built once a P/B slice shows up (`ensure_motion`).
-            motion: crate::plane::Plane::owned(if hdr.slice_type != crate::inter::SLICE_I {
-                try_vec![MotionInfo::intra(); grid_w * grid_h, "motion map"]
-            } else {
-                Vec::new()
-            }),
+            motion: Plane::default(),
             ref_list0: Vec::new(),
             ref_list1: Vec::new(),
             cur_poc: 0,
@@ -639,7 +616,7 @@ impl FullDecoder<'static> {
             cur_cu_inter: false,
             _curr_pic_ref_active: sps.curr_pic_ref_enabled && pps.curr_pic_ref_enabled,
             last_pu_merge: false,
-            cu_skip_map: try_vec![false; grid_w * grid_h, "CU skip map"],
+            cu_skip_map: Vec::new(),
             collocated_from_l0: hdr.collocated_from_l0,
             collocated_ref_idx: hdr.collocated_ref_idx,
             ref_frames: Vec::new(),
@@ -648,7 +625,11 @@ impl FullDecoder<'static> {
             mc_tmp: Vec::new(),
             sps,
             pps,
-        })
+        };
+        if hdr.slice_type != crate::inter::SLICE_I {
+            decoder.ensure_inter_maps()?;
+        }
+        Ok(decoder)
     }
 }
 
@@ -836,8 +817,7 @@ impl<'cab> FullDecoder<'cab> {
     fn enter_independent_slice(&mut self, hdr: &SliceHeader) -> Result<(), DecodeError> {
         self.slice_type = hdr.slice_type;
         if hdr.slice_type != crate::inter::SLICE_I {
-            self.may_have_inter = true;
-            self.ensure_motion()?;
+            self.ensure_inter_maps()?;
         }
         self.cabac_init = hdr.cabac_init;
         self.pred_weights = hdr.pred_weights.clone();
@@ -992,9 +972,9 @@ impl<'cab> FullDecoder<'cab> {
     /// `Ok(false)` if the stream is ineligible and the caller should fall back to
     /// the serial [`decode_slice`]. `Err` only on a genuine bitstream error.
     ///
-    /// Eligibility: WPP enabled, the segment starts at CTB 0, entry points are
-    /// present and number exactly `ctb_rows - 1`, more than one CTB row, and a
-    /// multi-threaded pool. Anything else → `Ok(false)`.
+    /// Requires an intra picture with WPP enabled, multiple CTB rows, and
+    /// a multi-threaded pool. The segment must start at CTB 0 and have
+    /// exactly `ctb_rows - 1` entry points.
     pub(crate) fn try_decode_wavefront(
         &mut self,
         rbsp: &[u8],
@@ -1002,7 +982,8 @@ impl<'cab> FullDecoder<'cab> {
         hdr: &SliceHeader,
         pool: &crate::threadpool::ThreadPool,
     ) -> Result<bool, DecodeError> {
-        if !self.pps.entropy_coding_sync_enabled
+        if self.may_have_inter
+            || !self.pps.entropy_coding_sync_enabled
             || self.tiles.is_some()
             || hdr.slice_segment_address != 0
             || self.ctb_rows <= 1
@@ -1125,6 +1106,7 @@ impl<'cab> FullDecoder<'cab> {
     /// from the factory are alive. The 2-CTB lag keeps concurrent row writes
     /// disjoint.
     pub(crate) fn row_factory(&mut self) -> RowFactory {
+        debug_assert!(!self.may_have_inter && self.slice_type == crate::inter::SLICE_I);
         RowFactory {
             y: (self.y.as_mut_ptr(), self.y.len()),
             cb: (self.cb.as_mut_ptr(), self.cb.len()),
@@ -1137,9 +1119,6 @@ impl<'cab> FullDecoder<'cab> {
             edge_h: (self.edge_h.as_mut_ptr(), self.edge_h.len()),
             bs_v: (self.bs_v.as_mut_ptr(), self.bs_v.len()),
             bs_h: (self.bs_h.as_mut_ptr(), self.bs_h.len()),
-            nz_coeff: (self.nz_coeff.as_mut_ptr(), self.nz_coeff.len()),
-            tu_edge_v: (self.tu_edge_v.as_mut_ptr(), self.tu_edge_v.len()),
-            tu_edge_h: (self.tu_edge_h.as_mut_ptr(), self.tu_edge_h.len()),
             slice_idx: (self.slice_idx.as_mut_ptr(), self.slice_idx.len()),
             ct_depth: (self.ct_depth.as_mut_ptr(), self.ct_depth.len()),
             qp_y_map: (self.qp_y_map.as_mut_ptr(), self.qp_y_map.len()),
@@ -1607,7 +1586,7 @@ impl<'cab> FullDecoder<'cab> {
             self.ctb_rows > 1 && self.w * self.h >= PARALLEL_FILTER_MIN_LUMA_SAMPLES;
         if any_deblock {
             self.finalize_coeff_bs();
-            self.apply_deblocking(deblock_pool.filter(|p| parallel_filters && p.threads() > 1));
+            self.apply_deblocking(deblock_pool.filter(|p| parallel_filters && p.threads() > 1))?;
         }
         if self.sps.sao_enabled {
             // Parallel SAO only when a pool is supplied (single-item path where
@@ -1755,7 +1734,10 @@ impl<'cab> FullDecoder<'cab> {
         self.sao[idx] = s;
     }
 
-    fn apply_deblocking(&mut self, pool: Option<&crate::threadpool::ThreadPool>) {
+    fn apply_deblocking(
+        &mut self,
+        pool: Option<&crate::threadpool::ThreadPool>,
+    ) -> Result<(), DecodeError> {
         // Move planes out first so the immutable borrows in `ctx` (qp_y_map,
         // tqb) don't conflict with taking `&mut self.y/cb/cr`.
         let y = self.y.take_vec();
@@ -1807,10 +1789,11 @@ impl<'cab> FullDecoder<'cab> {
             },
         };
         let out =
-            crate::deblock::apply_deblocking(pool, &ctx, &mut self.deblock_scratch, y, cb, cr);
+            crate::deblock::apply_deblocking(pool, &ctx, &mut self.deblock_scratch, y, cb, cr)?;
         self.y = crate::plane::Plane::owned(out.y);
         self.cb = crate::plane::Plane::owned(out.cb);
         self.cr = crate::plane::Plane::owned(out.cr);
+        Ok(())
     }
 
     #[inline]
@@ -4187,6 +4170,64 @@ fn gather_intra_refs(
     *left_corner = *above_corner;
 }
 
+/// A square aligned to the current transform size and contained in one CTB
+/// is a complete subtree of the Z scan, or part of a larger leaf. On a
+/// serial intra picture, each neighboring square is therefore either fully
+/// decoded or entirely pending. This also holds for 4:2:0 chroma because
+/// both axes map to the same aligned luma square.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn gather_interior_refs(
+    plane: &[u16],
+    (width, height): (usize, usize),
+    (x0, y0): (usize, usize),
+    n: usize,
+    shift: u32,
+    grid_w: usize,
+    decoded: &[bool],
+    above: &mut [u16],
+    left: &mut [u16],
+) -> bool {
+    if x0 == 0 || y0 == 0 || (x0 | y0) & (n - 1) != 0 || x0 + n > width || y0 + n > height {
+        return false;
+    }
+    let corner = ((y0 >> shift) - 1) * grid_w + (x0 >> shift) - 1;
+    if !decoded[corner] || !decoded[corner + 1] || !decoded[corner + grid_w] {
+        return false;
+    }
+    let cells = n >> shift;
+    let top_len = if x0 + n < width && decoded[corner + 1 + cells] {
+        (width - x0).min(2 * n)
+    } else {
+        n
+    };
+    let left_len = if y0 + n < height && decoded[corner + (1 + cells) * grid_w] {
+        (height - y0).min(2 * n)
+    } else {
+        n
+    };
+    debug_assert!(
+        (0..(width - x0).min(2 * n)).all(|i| decoded[corner + 1 + (i >> shift)] == (i < top_len))
+    );
+    debug_assert!(
+        (0..(height - y0).min(2 * n))
+            .all(|i| decoded[corner + (1 + (i >> shift)) * grid_w] == (i < left_len))
+    );
+
+    let start = (y0 - 1) * width + x0 - 1;
+    above[..=top_len].copy_from_slice(&plane[start..start + 1 + top_len]);
+    let last = above[top_len];
+    above[top_len + 1..].fill(last);
+    left[0] = above[0];
+    let column = (start + width..).step_by(width);
+    for (dst, index) in left[1..=left_len].iter_mut().zip(column) {
+        *dst = plane[index];
+    }
+    let last = left[left_len];
+    left[left_len + 1..].fill(last);
+    true
+}
+
 /// Gather the only edge read by an unfiltered, nonnegative-angle chroma
 /// predictor. A missing sample in the required span needs full substitution.
 #[inline]
@@ -4552,6 +4593,18 @@ impl<'cab> FullDecoder<'cab> {
                 ) {
                     return;
                 }
+            }
+
+            if !self.may_have_inter
+                && cell_w == cell_h
+                && n >= cell_w
+                && n * sub_w <= 1 << self.log2_ctb
+                && let (Plane::Owned(samples), Plane::Owned(map)) = (plane, decoded)
+                && gather_interior_refs(
+                    samples, dimensions, origin, n, shift_x, grid_w, map, above, left,
+                )
+            {
+                return;
             }
 
             // Gathering already clips to the coded plane. A chroma sample in
@@ -5328,9 +5381,6 @@ pub(crate) struct RowFactory {
     edge_h: (*mut bool, usize),
     bs_v: (*mut u8, usize),
     bs_h: (*mut u8, usize),
-    nz_coeff: (*mut bool, usize),
-    tu_edge_v: (*mut bool, usize),
-    tu_edge_h: (*mut bool, usize),
     slice_idx: (*mut u16, usize),
     ct_depth: (*mut u8, usize),
     qp_y_map: (*mut i16, usize),
@@ -5459,13 +5509,12 @@ impl RowFactory {
             edge_h: mkb(self.edge_h),
             bs_v: mk8(self.bs_v),
             bs_h: mk8(self.bs_h),
-            nz_coeff: mkb(self.nz_coeff),
-            tu_edge_v: mkb(self.tu_edge_v),
-            tu_edge_h: mkb(self.tu_edge_h),
-            // The decoders made here decode intra slices only, which have no
-            // inter PU edges to mark.
-            pu_edge_v: crate::plane::Plane::owned(Vec::new()),
-            pu_edge_h: crate::plane::Plane::owned(Vec::new()),
+            // Row decoders only process intra slices.
+            nz_coeff: Plane::default(),
+            tu_edge_v: Plane::default(),
+            tu_edge_h: Plane::default(),
+            pu_edge_v: Plane::default(),
+            pu_edge_h: Plane::default(),
             slice_idx: mku16(self.slice_idx),
             cur_slice_idx: 1,
             own_ctbs: None,
@@ -5533,7 +5582,7 @@ impl RowFactory {
             deblock_scratch: crate::deblock::DeblockScratch::default(),
             strong_smoothing: self.strong_smoothing,
             slice_type: self.slice_type,
-            may_have_inter: self.slice_type != crate::inter::SLICE_I,
+            may_have_inter: false,
             cabac_init: self.cabac_init,
             pred_weights: self.pred_weights.clone(),
             motion: unsafe { crate::plane::Plane::shared(self.motion.0, self.motion.1) },
@@ -7336,8 +7385,27 @@ impl<'cab> FullDecoder<'cab> {
         Ok((self.motion.take_vec(), self.grid_w, self.grid_h))
     }
 
+    /// Allocate the inter-only maps once, when the first P/B slice starts.
+    /// Any earlier I slices already wrote their strengths directly. Their
+    /// remaining cells start with intra motion, no skip and no inter edges.
+    fn ensure_inter_maps(&mut self) -> Result<(), DecodeError> {
+        self.ensure_motion()?;
+        if self.may_have_inter {
+            return Ok(());
+        }
+        let cells = self.grid_w * self.grid_h;
+        self.nz_coeff = Plane::owned(try_vec![false; cells, "decoder block map"]);
+        self.tu_edge_v = Plane::owned(try_vec![false; cells, "decoder block map"]);
+        self.tu_edge_h = Plane::owned(try_vec![false; cells, "decoder block map"]);
+        self.pu_edge_v = Plane::owned(try_vec![false; cells, "decoder block map"]);
+        self.pu_edge_h = Plane::owned(try_vec![false; cells, "decoder block map"]);
+        self.cu_skip_map = try_vec![false; cells, "CU skip map"];
+        self.may_have_inter = true;
+        Ok(())
+    }
+
     /// Build the motion field, every block intra, unless it already exists.
-    /// It is left unallocated while the picture has only I slices.
+    /// An all-intra picture needs it only if it enters the DPB.
     fn ensure_motion(&mut self) -> Result<(), DecodeError> {
         let cells = self.grid_w * self.grid_h;
         if self.motion.len() != cells {
@@ -8021,6 +8089,55 @@ mod tests {
     use crate::inter::{MotionInfo, Mv, PredFlags};
 
     #[test]
+    fn first_inter_slice_allocates_maps_once() {
+        use crate::inter::{SLICE_B, SLICE_I, SLICE_P};
+        // Minimal 32x16 4:2:0 SPS and I slice. Only the slice type changes
+        // for this test of picture allocation and subsequent slice entry.
+        let sps = crate::config::parse_sps(&[
+            1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xa0, 0x42, 0x11, 0x77, 0xab, 0xc2, 0x08,
+        ])
+        .unwrap();
+        let pps = crate::config::Pps::test_default();
+        let mut hdr =
+            super::parse_slice_header_full(&[0x26, 1, 0xaf, 0x80], &sps, &pps, 19).unwrap();
+        assert_eq!(hdr.slice_type, SLICE_I);
+        let new = |hdr: &super::SliceHeader| {
+            super::FullDecoder::new(&[0; 4], sps.clone(), pps.clone(), hdr).unwrap()
+        };
+        let lengths = |d: &super::FullDecoder<'_>| {
+            [
+                d.nz_coeff.len(),
+                d.tu_edge_v.len(),
+                d.tu_edge_h.len(),
+                d.pu_edge_v.len(),
+                d.pu_edge_h.len(),
+                d.cu_skip_map.len(),
+            ]
+        };
+        // The DPB can request motion even for an all-intra picture.
+        let mut intra = new(&hdr);
+        assert_eq!(intra.motion.len(), 0);
+        assert_eq!(intra.take_motion().unwrap().0.len(), 32);
+        assert_eq!(lengths(&intra), [0; 6]);
+
+        let mut d = new(&hdr);
+        assert_eq!(lengths(&d), [0; 6]);
+        hdr.slice_type = SLICE_P;
+        d.enter_independent_slice(&hdr).unwrap();
+        assert_eq!(lengths(&d), [32; 6]);
+        assert_eq!(d.motion.len(), 32);
+        assert!(d.motion.whole().iter().all(|mi| mi.is_intra));
+        d.nz_coeff[0] = true;
+        d.cu_skip_map[1] = true;
+        for kind in [SLICE_I, SLICE_B] {
+            hdr.slice_type = kind;
+            d.enter_independent_slice(&hdr).unwrap();
+            assert!(d.nz_coeff[0] && d.cu_skip_map[1]);
+        }
+        assert_eq!(lengths(&new(&hdr)), [32; 6]);
+    }
+
+    #[test]
     fn rext_rdpcm_preserves_rotation_order_and_block_bounds() {
         let input: [i16; 17] = std::array::from_fn(|i| i as i16 + 1);
         let mut horizontal = input;
@@ -8040,6 +8157,95 @@ mod tests {
                 16, 15, 14, 13, 28, 26, 24, 22, 36, 33, 30, 27, 40, 36, 32, 28, 17
             ],
         );
+    }
+
+    #[test]
+    fn interior_references_match_cell_by_cell_gather_in_z_order() {
+        for shift in [1u32, 2] {
+            // Cover full CTBs and a partial final CTB on both axes, for
+            // luma (4 samples per grid cell) and 4:2:0 chroma (2 samples).
+            let cell = 1usize << shift;
+            let ctb = 16 * cell;
+            let (w, h) = (2 * ctb + 13, 2 * ctb + 7);
+            let stride = w.div_ceil(cell);
+            let index = |x: usize, y: usize| (y >> shift) * stride + (x >> shift);
+            let mut ranks = vec![];
+            for y in (0..h).step_by(cell) {
+                for x in (0..w).step_by(cell) {
+                    let rs = (y / ctb) * w.div_ceil(ctb) + x / ctb;
+                    let (lx, ly) = (x / cell * 4, y / cell * 4);
+                    ranks.push(crate::ibc::min_tb_addr_zs(lx, ly, 6, 2, rs).unwrap());
+                }
+            }
+            let plane = Plane::owned((0..w * h).map(|i| (i * 721) as u16).collect());
+            let mut decoded = vec![false; ranks.len()];
+            for n in [4usize, 8, 16, 32] {
+                let mut above = vec![0; 2 * n + 1];
+                let mut left = above.clone();
+                let mut full_above = above.clone();
+                let mut full_left = above.clone();
+                for y in (0..h).step_by(n) {
+                    for x in (0..w).step_by(n) {
+                        let rank = ranks[index(x, y)];
+                        for (done, &other) in decoded.iter_mut().zip(&ranks) {
+                            *done = other < rank;
+                        }
+                        let gathered = super::gather_interior_refs(
+                            plane.whole(),
+                            (w, h),
+                            (x, y),
+                            n,
+                            shift,
+                            stride,
+                            &decoded,
+                            &mut above,
+                            &mut left,
+                        );
+                        assert_eq!(gathered, x > 0 && y > 0 && x + n <= w && y + n <= h);
+                        if !gathered {
+                            continue;
+                        }
+                        gather_intra_refs(
+                            &plane,
+                            (w, h),
+                            (x, y),
+                            (cell, cell),
+                            &mut full_above,
+                            &mut full_left,
+                            128,
+                            |i, j| decoded[index(i, j)],
+                        );
+                        assert_eq!(above, full_above, "above at ({x}, {y}), n={n}");
+                        assert_eq!(left, full_left, "left at ({x}, {y}), n={n}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interior_references_require_alignment_and_primary_neighbors() {
+        let gather = |origin, map: &[bool]| {
+            super::gather_interior_refs(
+                &[0; 16 * 16],
+                (16, 16),
+                origin,
+                8,
+                2,
+                4,
+                map,
+                &mut [0; 17],
+                &mut [0; 17],
+            )
+        };
+        assert!(!gather((4, 8), &[true; 16]));
+        assert!(!gather((8, 4), &[true; 16]));
+        // The corner, first cell above, and first cell to the left.
+        for missing in [5, 6, 9] {
+            let mut map = [true; 16];
+            map[missing] = false;
+            assert!(!gather((8, 8), &map));
+        }
     }
 
     #[test]

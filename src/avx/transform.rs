@@ -615,48 +615,6 @@ fn ld_i16x8(src: &[i16]) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn ld_i16x4_as_x8(src: &[i16]) -> __m256i {
-    debug_assert!(src.len() >= 4);
-    unsafe {
-        let lo = _mm_loadl_epi64(src.as_ptr().cast::<__m128i>());
-        _mm256_inserti128_si256::<0>(_mm256_setzero_si256(), lo)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn ld_i16_block<const N: usize>(src: &[i16]) -> __m256i {
-    if N == 4 {
-        ld_i16x4_as_x8(src)
-    } else {
-        ld_i16x8(src)
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st_i16x8_from_s32x8(dst: &mut [i16], v: __m256i) {
-    debug_assert!(dst.len() >= 8);
-    unsafe {
-        let lo = _mm256_castsi256_si128(v);
-        let hi = _mm256_extracti128_si256::<1>(v);
-        let p = _mm_packs_epi32(lo, hi);
-        _mm_storeu_si128(dst.as_mut_ptr().cast::<__m128i>(), p);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
-fn st_i16x4_from_s32x4(dst: &mut [i16], v: __m128i) {
-    debug_assert!(dst.len() >= 4);
-    unsafe {
-        let p = _mm_packs_epi32(v, _mm_setzero_si128());
-        _mm_storel_epi64(dst.as_mut_ptr().cast::<__m128i>(), p);
-    }
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
 fn pr(a: __m256i, b: __m256i) -> __m256i {
     _mm256_unpacklo_epi16(a, b)
 }
@@ -670,30 +628,6 @@ fn pmadd_lanes(p: __m256i, k0: i32, k1: i32) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn tr_store_4x4_i16(
-    dst: &mut [i16],
-    stride: usize,
-    lane_base: usize,
-    elem_base: usize,
-    v: [__m256i; 4],
-) {
-    debug_assert!(dst.len() >= (lane_base + 4) * stride);
-    debug_assert!(elem_base + 4 <= stride);
-    let lo = [
-        _mm256_castsi256_si128(v[0]),
-        _mm256_castsi256_si128(v[1]),
-        _mm256_castsi256_si128(v[2]),
-        _mm256_castsi256_si128(v[3]),
-    ];
-    let t = transpose_4x4_s32(lo);
-    st_i16x4_from_s32x4(&mut dst[lane_base * stride + elem_base..], t[0]);
-    st_i16x4_from_s32x4(&mut dst[(lane_base + 1) * stride + elem_base..], t[1]);
-    st_i16x4_from_s32x4(&mut dst[(lane_base + 2) * stride + elem_base..], t[2]);
-    st_i16x4_from_s32x4(&mut dst[(lane_base + 3) * stride + elem_base..], t[3]);
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
 fn tr_store_8x8_i16(
     dst: &mut [i16],
     stride: usize,
@@ -701,17 +635,37 @@ fn tr_store_8x8_i16(
     elem_base: usize,
     v: [__m256i; 8],
 ) {
-    debug_assert!(dst.len() >= (lane_base + 8) * stride);
-    debug_assert!(elem_base + 8 <= stride);
-    let t = transpose_8x8_s32(v);
-    st_i16x8_from_s32x8(&mut dst[lane_base * stride + elem_base..], t[0]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 1) * stride + elem_base..], t[1]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 2) * stride + elem_base..], t[2]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 3) * stride + elem_base..], t[3]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 4) * stride + elem_base..], t[4]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 5) * stride + elem_base..], t[5]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 6) * stride + elem_base..], t[6]);
-    st_i16x8_from_s32x8(&mut dst[(lane_base + 7) * stride + elem_base..], t[7]);
+    // Each input holds eight rounded outputs. Saturate before transposing,
+    // so the two 128-bit halves transpose four independent rows apiece.
+    let a = _mm256_packs_epi32(v[0], v[4]);
+    let b = _mm256_packs_epi32(v[1], v[5]);
+    let c = _mm256_packs_epi32(v[2], v[6]);
+    let d = _mm256_packs_epi32(v[3], v[7]);
+    let ab0 = _mm256_unpacklo_epi16(a, b);
+    let ab1 = _mm256_unpackhi_epi16(a, b);
+    let cd0 = _mm256_unpacklo_epi16(c, d);
+    let cd1 = _mm256_unpackhi_epi16(c, d);
+    let x0 = _mm256_unpacklo_epi32(ab0, cd0);
+    let x1 = _mm256_unpackhi_epi32(ab0, cd0);
+    let x2 = _mm256_unpacklo_epi32(ab1, cd1);
+    let x3 = _mm256_unpackhi_epi32(ab1, cd1);
+    let rows = [
+        _mm256_unpacklo_epi64(x0, x2),
+        _mm256_unpackhi_epi64(x0, x2),
+        _mm256_unpacklo_epi64(x1, x3),
+        _mm256_unpackhi_epi64(x1, x3),
+    ];
+    assert!(matches!(stride, 8 | 16 | 32) && elem_base <= stride - 8);
+    let dst = &mut dst[lane_base * stride..][..8 * stride];
+    for (i, row) in rows.into_iter().enumerate() {
+        // SAFETY: Each half writes eight i16 values within one of the eight
+        // destination rows. Neither the block nor its rows require alignment.
+        unsafe {
+            let p = dst.as_mut_ptr().add(i * stride + elem_base);
+            _mm_storeu_si128(p.cast(), _mm256_castsi256_si128(row));
+            _mm_storeu_si128(p.add(4 * stride).cast(), _mm256_extracti128_si256::<1>(row));
+        }
+    }
 }
 
 #[inline]
@@ -1043,12 +997,7 @@ fn idct32_p<const ACTIVE: usize>(c: &[__m256i; ACTIVE]) -> [__m256i; 32] {
 #[inline]
 #[target_feature(enable = "avx2")]
 fn idct_p<const N: usize>(c: &[__m256i; N]) -> [__m256i; N] {
-    debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
     match N {
-        4 => {
-            let r = idct4_p([c[0], c[1], c[2], c[3]]);
-            std::array::from_fn(|i| r[i])
-        }
         8 => {
             let src = std::array::from_fn(|i| c[i]);
             let r = idct8_p::<8>(&src);
@@ -1095,14 +1044,6 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
     out: &mut [i16],
 ) {
     match N {
-        4 => inv_dct_n_into_avx2_16_scratch::<N>(
-            coeff,
-            bit_depth,
-            nx,
-            coded_groups,
-            &mut [0; 16],
-            out,
-        ),
         8 => inv_dct_n_into_avx2_16_scratch::<N>(
             coeff,
             bit_depth,
@@ -1119,7 +1060,7 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
             &mut [0; 256],
             out,
         ),
-        _ => inv_dct_n_into_avx2_16_scratch::<N>(
+        32 => inv_dct_n_into_avx2_16_scratch::<N>(
             coeff,
             bit_depth,
             nx,
@@ -1127,6 +1068,7 @@ fn inv_dct_n_into_avx2_16<const N: usize>(
             &mut [0; 1024],
             out,
         ),
+        _ => unreachable!("unsupported packed inverse transform size"),
     }
 }
 
@@ -1141,28 +1083,15 @@ fn inv_dct_n_into_avx2_16_scratch<const N: usize>(
     tmp: &mut [i16],
     out: &mut [i16],
 ) {
-    debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(N == 8 || N == 16 || N == 32);
     debug_assert!(tmp.len() == N * N);
-    debug_assert!(coeff.len() >= N * N);
+    let coeff = &coeff[..N * N];
     debug_assert!(out.len() >= N * N);
 
     let shift1 = 7i32;
     let add1 = 1i32 << (shift1 - 1);
     let shift2 = 20 - bit_depth as i32;
     let add2 = 1i32 << (shift2 - 1);
-
-    if N == 4 {
-        let src: [__m256i; N] = std::array::from_fn(|k| ld_i16_block::<N>(&coeff[k * N..]));
-        let raw = idct_p::<N>(&src);
-        let v = std::array::from_fn(|j| round_shift_s32x8(raw[j], add1, shift1));
-        tr_store_4x4_i16(tmp, N, 0, 0, v);
-
-        let src: [__m256i; N] = std::array::from_fn(|k| ld_i16_block::<N>(&tmp[k * N..]));
-        let raw = idct_p::<N>(&src);
-        let v = std::array::from_fn(|j| round_shift_s32x8(raw[j], add2, shift2));
-        tr_store_4x4_i16(out, N, 0, 0, v);
-        return;
-    }
 
     // Columns >= nx are zero on input; skip them (tmp stays zero there).
     let ncol = ((nx.min(N) + 7) & !7).max(8);
@@ -1183,7 +1112,7 @@ fn inv_dct_n_into_avx2_16_scratch<const N: usize>(
             };
             std::array::from_fn(|j| raw[j])
         } else {
-            let src = std::array::from_fn(|k| ld_i16_block::<N>(&coeff[k * N + c..]));
+            let src = std::array::from_fn(|k| ld_i16x8(&coeff[k * N + c..]));
             idct_p::<N>(&src)
         };
         for m in (0..N).step_by(8) {
@@ -1203,7 +1132,7 @@ fn inv_dct_n_into_avx2_16_scratch<const N: usize>(
     }
 
     for r in (0..N).step_by(8) {
-        let src: [__m256i; N] = std::array::from_fn(|k| ld_i16_block::<N>(&tmp[k * N + r..]));
+        let src: [__m256i; N] = std::array::from_fn(|k| ld_i16x8(&tmp[k * N + r..]));
         let raw = idct_p::<N>(&src);
         for x in (0..N).step_by(8) {
             let v = std::array::from_fn(|j| round_shift_s32x8(raw[x + j], add2, shift2));
@@ -1213,38 +1142,61 @@ fn inv_dct_n_into_avx2_16_scratch<const N: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn inv_transform_dst4_into_avx2_16(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
-    debug_assert!(coeff.len() >= 16);
-    debug_assert!(out.len() >= 16);
-    let shift1 = 7i32;
-    let add1 = 1i32 << (shift1 - 1);
-    let shift2 = 20 - bit_depth as i32;
-    let add2 = 1i32 << (shift2 - 1);
-    let mut tmp = [0i16; 16];
+fn inv_transform4_into_avx2_16<const DST: bool>(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
+    const DCT4: [[i32; 4]; 4] = [
+        [64, 64, 64, 64],
+        [83, 36, -36, -83],
+        [64, -64, -64, 64],
+        [36, -83, 83, -36],
+    ];
+    let matrix = if DST { &DST4 } else { &DCT4 };
+    let pair = |k: usize, x: usize| (matrix[k][x] & 0xffff) | (matrix[k + 1][x] << 16);
 
-    let c: [__m256i; 4] = std::array::from_fn(|k| ld_i16x4_as_x8(&coeff[k * 4..]));
-    let p01 = pr(c[0], c[1]);
-    let p23 = pr(c[2], c[3]);
-    let v = std::array::from_fn(|m| {
-        let acc = add(
-            pmadd_lanes(p01, DST4[0][m], DST4[1][m]),
-            pmadd_lanes(p23, DST4[2][m], DST4[3][m]),
+    let coeff = &coeff[..16];
+    let out = &mut out[..16];
+    // SAFETY: The input slice contains all sixteen i16 coefficients.
+    let src = unsafe { _mm256_loadu_si256(coeff.as_ptr().cast()) };
+    // Pair adjacent input rows at each column. Compute output rows 0 and 2
+    // together, then 1 and 3, so lane-local saturation gives raster order.
+    let mask = _mm_setr_epi8(0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15);
+    let pairs = _mm256_shuffle_epi8(src, _mm256_broadcastsi128_si256(mask));
+    let p01 = _mm256_permute2x128_si256::<0x00>(pairs, pairs);
+    let p23 = _mm256_permute2x128_si256::<0x11>(pairs, pairs);
+    let vertical = |y| {
+        let weights = |k| {
+            let a = pair(k, y);
+            let b = pair(k, y + 2);
+            _mm256_setr_epi32(a, a, a, a, b, b, b, b)
+        };
+        let sum = add(
+            _mm256_madd_epi16(p01, weights(0)),
+            _mm256_madd_epi16(p23, weights(2)),
         );
-        round_shift_s32x8(acc, add1, shift1)
-    });
-    tr_store_4x4_i16(&mut tmp, 4, 0, 0, v);
+        round_shift_s32x8(sum, 64, 7)
+    };
+    let mid = _mm256_packs_epi32(vertical(0), vertical(1));
 
-    let c: [__m256i; 4] = std::array::from_fn(|k| ld_i16x4_as_x8(&tmp[k * 4..]));
-    let p01 = pr(c[0], c[1]);
-    let p23 = pr(c[2], c[3]);
-    let v = std::array::from_fn(|m| {
-        let acc = add(
-            pmadd_lanes(p01, DST4[0][m], DST4[1][m]),
-            pmadd_lanes(p23, DST4[2][m], DST4[3][m]),
+    // Each row now holds two adjacent pairs. Duplicate each pair to
+    // calculate two adjacent columns at once, keeping all four rows live.
+    let p01 = _mm256_shuffle_epi32::<0xa0>(mid);
+    let p23 = _mm256_shuffle_epi32::<0xf5>(mid);
+    let shift = 20 - i32::from(bit_depth);
+    let horizontal = |x| {
+        let weights = |k| {
+            let a = pair(k, x);
+            let b = pair(k, x + 1);
+            _mm256_setr_epi32(a, b, a, b, a, b, a, b)
+        };
+        let sum = add(
+            _mm256_madd_epi16(p01, weights(0)),
+            _mm256_madd_epi16(p23, weights(2)),
         );
-        round_shift_s32x8(acc, add2, shift2)
-    });
-    tr_store_4x4_i16(out, 4, 0, 0, v);
+        round_shift_s32x8(sum, 1 << (shift - 1), shift)
+    };
+    let packed = _mm256_packs_epi32(horizontal(0), horizontal(2));
+    let result = _mm256_shuffle_epi32::<0xd8>(packed);
+    // SAFETY: The output slice contains the complete 4×4 block.
+    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), result) }
 }
 
 pub(crate) fn inv_transform_into_avx2_16(
@@ -1256,7 +1208,7 @@ pub(crate) fn inv_transform_into_avx2_16(
 ) {
     unsafe {
         match n {
-            4 => inv_dct_n_into_avx2_16::<4>(coeff, bit_depth, nx, u64::MAX, out),
+            4 => inv_transform4_into_avx2_16::<false>(coeff, bit_depth, out),
             8 => inv_dct_n_into_avx2_16::<8>(coeff, bit_depth, nx, u64::MAX, out),
             16 => inv_dct_n_into_avx2_16::<16>(coeff, bit_depth, nx, u64::MAX, out),
             32 => inv_dct_n_into_avx2_16::<32>(coeff, bit_depth, nx, u64::MAX, out),
@@ -1281,5 +1233,64 @@ pub(crate) fn inv_transform_coded32_into_avx2_16(
 }
 
 pub(crate) fn inv_transform_dst_into_avx2_16(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
-    unsafe { inv_transform_dst4_into_avx2_16(coeff, bit_depth, out) }
+    unsafe { inv_transform4_into_avx2_16::<true>(coeff, bit_depth, out) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inv_transform_dst_into_avx2_16, inv_transform_into_avx2_16};
+    use crate::transform::{inv_transform_dst_into_scalar16, inv_transform_into_scalar16};
+
+    #[test]
+    fn packed_dct4_rounds_signed_dc() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut coeff = [0; 16];
+        let mut out = [0; 16];
+        for (dc, expected) in [(62, 0), (63, 1), (-65, 0), (-66, -1)] {
+            coeff[0] = dc;
+            inv_transform_into_avx2_16(&coeff, 4, 8, 1, &mut out);
+            assert_eq!(out, [expected; 16], "DC = {dc}");
+        }
+    }
+
+    #[test]
+    fn packed_avx2_inverse_matches_scalar() {
+        if !std::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut coeff = [0i16; 1025];
+        let mut expected = [0i16; 1024];
+        let mut actual = [12345i16; 1026];
+        for n in [4, 8, 16, 32] {
+            let count = n * n;
+            let src = &mut coeff[1..=count];
+            let reference = &mut expected[..count];
+            for sample in 0..=count.min(64) {
+                src.fill(0);
+                let nx = if sample < count.min(64) {
+                    let pos = sample * (count - 1) / (count.min(64) - 1);
+                    src[pos] = if sample % 2 == 0 { i16::MIN } else { i16::MAX };
+                    pos % n + 1
+                } else {
+                    for (i, v) in src.iter_mut().enumerate() {
+                        *v = (i * 7919 + 19937) as i16;
+                    }
+                    n
+                };
+                let out = &mut actual[1..=count];
+                inv_transform_into_scalar16(src, n, 8, nx, reference);
+                inv_transform_into_avx2_16(src, n, 8, nx, out);
+                assert_eq!(out, reference, "DCT {n}×{n} sample {sample}");
+                if n == 4 {
+                    inv_transform_dst_into_scalar16(src, 8, reference);
+                    inv_transform_dst_into_avx2_16(src, 8, out);
+                    assert_eq!(out, reference, "DST sample {sample}");
+                }
+                assert_eq!(actual[0], 12345);
+                assert_eq!(actual[count + 1], 12345);
+            }
+        }
+    }
 }

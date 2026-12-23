@@ -549,9 +549,6 @@ impl<'cab> FullDecoder<'cab> {
         reconstructor.edge_h = Plane::owned(Vec::new());
         reconstructor.bs_v = Plane::owned(Vec::new());
         reconstructor.bs_h = Plane::owned(Vec::new());
-        reconstructor.nz_coeff = Plane::owned(Vec::new());
-        reconstructor.tu_edge_v = Plane::owned(Vec::new());
-        reconstructor.tu_edge_h = Plane::owned(Vec::new());
         reconstructor.ct_depth = Plane::owned(Vec::new());
         reconstructor.qp_y_map = Plane::owned(Vec::new());
         reconstructor.sao = Plane::owned(Vec::new());

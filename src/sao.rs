@@ -621,13 +621,7 @@ fn apply_sao_ctb_row(
     }
 }
 
-/// Banded SAO kernel: reads the *full* source plane at global coordinates
-/// (so edge-offset neighbor lookups across the band's top/bottom edge stay
-/// correct) and writes to a *band* destination whose local row 0 is global row
-/// `band_y0` — i.e. `dst_band[(y - band_y0) * w + x]`. This is the parallel
-/// analogue of the serial `apply_sao_plane`, split so disjoint bands can run on
-/// separate threads. Bit-exact with the serial path because both read only from
-/// the untouched clone and write each output pixel exactly once.
+/// Band offsets use only the current sample, so each band can update in place.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn apply_sao_band_offset_banded_inplace_scalar(
@@ -664,6 +658,9 @@ fn apply_sao_band_offset_banded_inplace_scalar(
     }
 }
 
+/// The band starts at global row `band_y0`. Read the full source plane so
+/// edge classification can use neighbors across the band's top and bottom
+/// edges while each worker writes only to its own destination band.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sao_plane_banded_scalar(
     dst_band: &mut [u16],

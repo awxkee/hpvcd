@@ -303,17 +303,7 @@ fn idct32_p<const ACTIVE: usize>(c: &[int16x4_t; ACTIVE]) -> [int32x4_t; 32] {
 #[inline]
 #[target_feature(enable = "neon")]
 fn idct_p<const N: usize>(c: &[int16x4_t; N]) -> [int32x4_t; N] {
-    debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
     match N {
-        4 => {
-            let r = idct4_p([c[0], c[1], c[2], c[3]]);
-            std::array::from_fn(|i| r[i])
-        }
-        8 => {
-            let src = std::array::from_fn(|i| c[i]);
-            let r = idct8_p::<8>(&src);
-            std::array::from_fn(|i| r[i])
-        }
         16 => {
             let src = std::array::from_fn(|i| c[i]);
             let r = idct16_p::<16>(&src);
@@ -328,55 +318,74 @@ fn idct_p<const N: usize>(c: &[int16x4_t; N]) -> [int32x4_t; N] {
     }
 }
 
-/// Store four i16x4 vectors as a transposed 4x4 block.
+/// Combine opposite halves of an eight-row strip, transposing both
+/// four-row tiles in parallel. Each result is a complete eight-sample row.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tr_store_4x4(
-    dst: &mut [i16],
-    stride: usize,
-    lane_base: usize,
-    elem_base: usize,
-    v: [int16x4_t; 4],
-) {
-    let t01 = vtrn_s16(v[0], v[1]);
-    let t23 = vtrn_s16(v[2], v[3]);
-    let r0 = vtrn_s32(vreinterpret_s32_s16(t01.0), vreinterpret_s32_s16(t23.0));
-    let r1 = vtrn_s32(vreinterpret_s32_s16(t01.1), vreinterpret_s32_s16(t23.1));
-    st_i16x4(
-        &mut dst[lane_base * stride + elem_base..],
-        vreinterpret_s16_s32(r0.0),
-    );
-    st_i16x4(
-        &mut dst[(lane_base + 1) * stride + elem_base..],
-        vreinterpret_s16_s32(r1.0),
-    );
-    st_i16x4(
-        &mut dst[(lane_base + 2) * stride + elem_base..],
-        vreinterpret_s16_s32(r0.1),
-    );
-    st_i16x4(
-        &mut dst[(lane_base + 3) * stride + elem_base..],
-        vreinterpret_s16_s32(r1.1),
-    );
+fn transpose_4x8(v: [int16x8_t; 4]) -> [int16x8_t; 4] {
+    let t01 = vtrnq_s16(v[0], v[1]);
+    let t23 = vtrnq_s16(v[2], v[3]);
+    let r0 = vtrnq_s32(vreinterpretq_s32_s16(t01.0), vreinterpretq_s32_s16(t23.0));
+    let r1 = vtrnq_s32(vreinterpretq_s32_s16(t01.1), vreinterpretq_s32_s16(t23.1));
+    [
+        vreinterpretq_s16_s32(r0.0),
+        vreinterpretq_s16_s32(r1.0),
+        vreinterpretq_s16_s32(r0.1),
+        vreinterpretq_s16_s32(r1.1),
+    ]
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn first_pass_rows(raw: &[int32x4_t; 8]) -> [int16x8_t; 4] {
+    transpose_4x8(std::array::from_fn(|j| {
+        vqrshrn_high_n_s32::<7>(vqrshrn_n_s32::<7>(raw[j]), raw[j + 4])
+    }))
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn store_strip<const N: usize>(dst: &mut [i16], r: usize, x: usize, rows: [int16x8_t; 4]) {
+    let dst = &mut dst[r * N..][..4 * N];
+    assert!(matches!(N, 8 | 16 | 32) && x <= N - 8);
+    for (i, row) in rows.into_iter().enumerate() {
+        // SAFETY: The slice holds four rows and x leaves eight samples in each.
+        unsafe { vst1q_s16(dst.as_mut_ptr().add(i * N + x), row) }
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn finish_strip<const N: usize>(raw: [int32x4_t; N], bit_depth: u8, out: &mut [i16], r: usize) {
+    let shift = vdupq_n_s32(i32::from(bit_depth) - 20);
+    for (i, block) in raw.as_chunks::<8>().0.iter().enumerate() {
+        // For 8-bit samples the second shift is 20 - 8. NEON can round,
+        // saturate and narrow in a single instruction per half.
+        let v = std::array::from_fn(|j| {
+            let lo = block[j];
+            let hi = block[j + 4];
+            if bit_depth == 8 {
+                vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(lo), hi)
+            } else {
+                vqmovn_high_s32(vqmovn_s32(vrshlq_s32(lo, shift)), vrshlq_s32(hi, shift))
+            }
+        });
+        store_strip::<N>(out, r, i * 8, transpose_4x8(v));
+    }
 }
 
 #[inline(never)]
 #[target_feature(enable = "neon")]
-fn inv_dct32_pruned_second_pass<const ACTIVE: usize>(
-    tmp: &[i16],
-    shift: int32x4_t,
-    out: &mut [i16],
-) {
+fn inv_dct32_pruned_second_pass<const ACTIVE: usize>(tmp: &[i16], bit_depth: u8, out: &mut [i16]) {
     for r in (0..32).step_by(4) {
         let src = std::array::from_fn(|k| ld_i16x4(&tmp[k * 32 + r..]));
         let raw = idct32_p::<ACTIVE>(&src);
-        for x in (0..32).step_by(4) {
-            let v = std::array::from_fn(|j| vqmovn_s32(vrshlq_s32(raw[x + j], shift)));
-            tr_store_4x4(out, 32, r, x, v);
-        }
+        finish_strip(raw, bit_depth, out, r);
     }
 }
 
+// Keep the large scratch blocks out of the 4×4 dispatch path.
+#[inline(never)]
 #[target_feature(enable = "neon")]
 fn inv_dct_n_into_neon_16<const N: usize>(
     coeff: &[i16],
@@ -388,14 +397,13 @@ fn inv_dct_n_into_neon_16<const N: usize>(
     // The intermediate block is sized to the transform, so a small transform
     // does not zero a 32×32 scratch.
     match N {
-        4 => inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 16], out),
-        8 => inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 64], out),
         16 => {
             inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 256], out)
         }
-        _ => {
+        32 => {
             inv_dct_n_scratch_neon_16::<N>(coeff, bit_depth, nx, coded_groups, &mut [0; 1024], out)
         }
+        _ => unreachable!(),
     }
 }
 
@@ -410,9 +418,9 @@ fn inv_dct_n_scratch_neon_16<const N: usize>(
     tmp: &mut [i16],
     out: &mut [i16],
 ) {
-    debug_assert!(N == 4 || N == 8 || N == 16 || N == 32);
+    debug_assert!(N == 16 || N == 32);
+    let coeff = &coeff[..N * N];
     debug_assert!(tmp.len() == N * N);
-    let shift2 = vdupq_n_s32(i32::from(bit_depth) - 20);
 
     // Columns >= nx are zero on input; skip them (tmp stays zero there).
     let ncol = ((nx.min(N) + 3) & !3).max(4);
@@ -436,18 +444,28 @@ fn inv_dct_n_scratch_neon_16<const N: usize>(
             let src = std::array::from_fn(|k| ld_i16x4(&coeff[k * N + c..]));
             idct_p::<N>(&src)
         };
-        for m in (0..N).step_by(4) {
-            let v = std::array::from_fn(|j| vqrshrn_n_s32::<7>(raw[m + j]));
-            tr_store_4x4(tmp, N, c, m, v);
+        for (i, block) in raw.as_chunks::<8>().0.iter().enumerate() {
+            store_strip::<N>(tmp, c, i * 8, first_pass_rows(block));
         }
     }
 
+    // The first pass left every transposed row after ncol at zero.
+    if N == 16 && ncol <= 8 {
+        for r in (0..16).step_by(4) {
+            let raw = if ncol == 4 {
+                idct16_p::<4>(&std::array::from_fn(|k| ld_i16x4(&tmp[k * 16 + r..])))
+            } else {
+                idct16_p::<8>(&std::array::from_fn(|k| ld_i16x4(&tmp[k * 16 + r..])))
+            };
+            finish_strip(raw, bit_depth, out, r);
+        }
+        return;
+    }
     if N == 32 && coded_groups != u64::MAX && ncol <= 16 {
-        // The first pass left every transposed row after ncol at zero.
         match ncol {
-            4 => inv_dct32_pruned_second_pass::<4>(tmp, shift2, out),
-            8 => inv_dct32_pruned_second_pass::<8>(tmp, shift2, out),
-            _ => inv_dct32_pruned_second_pass::<16>(tmp, shift2, out),
+            4 => inv_dct32_pruned_second_pass::<4>(tmp, bit_depth, out),
+            8 => inv_dct32_pruned_second_pass::<8>(tmp, bit_depth, out),
+            _ => inv_dct32_pruned_second_pass::<16>(tmp, bit_depth, out),
         }
         return;
     }
@@ -455,57 +473,84 @@ fn inv_dct_n_scratch_neon_16<const N: usize>(
     for r in (0..N).step_by(4) {
         let src: [int16x4_t; N] = std::array::from_fn(|k| ld_i16x4(&tmp[k * N + r..]));
         let raw = idct_p::<N>(&src);
-        for x in (0..N).step_by(4) {
-            let v = std::array::from_fn(|j| vqmovn_s32(vrshlq_s32(raw[x + j], shift2)));
-            tr_store_4x4(out, N, r, x, v);
-        }
+        finish_strip(raw, bit_depth, out, r);
     }
 }
 
+#[inline]
 #[target_feature(enable = "neon")]
-fn inv_transform_dst4_into_neon_16(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
-    debug_assert!(coeff.len() >= 16);
-    debug_assert!(out.len() >= 16);
-    let shift2 = vdupq_n_s32(i32::from(bit_depth) - 20);
-    let mut tmp = [0i16; 16];
+fn transpose_4x4(v: [int16x4_t; 4]) -> [int16x4_t; 4] {
+    let t01 = vtrn_s16(v[0], v[1]);
+    let t23 = vtrn_s16(v[2], v[3]);
+    let r0 = vtrn_s32(vreinterpret_s32_s16(t01.0), vreinterpret_s32_s16(t23.0));
+    let r1 = vtrn_s32(vreinterpret_s32_s16(t01.1), vreinterpret_s32_s16(t23.1));
+    [
+        vreinterpret_s16_s32(r0.0),
+        vreinterpret_s16_s32(r1.0),
+        vreinterpret_s16_s32(r0.1),
+        vreinterpret_s16_s32(r1.1),
+    ]
+}
 
-    let c: [int16x4_t; 4] = std::array::from_fn(|k| ld_i16x4(&coeff[k * 4..]));
-    let v = std::array::from_fn(|m| {
-        let acc = vmlal_n_s16(
-            vmlal_n_s16(
-                vmlal_n_s16(
-                    vmull_n_s16(c[0], DST4[0][m] as i16),
-                    c[1],
-                    DST4[1][m] as i16,
-                ),
-                c[2],
-                DST4[2][m] as i16,
-            ),
-            c[3],
-            DST4[3][m] as i16,
-        );
-        vqrshrn_n_s32::<7>(acc)
-    });
-    tr_store_4x4(&mut tmp, 4, 0, 0, v);
+#[inline]
+#[target_feature(enable = "neon")]
+fn transform4<const DST: bool>(c: [int16x4_t; 4]) -> [int32x4_t; 4] {
+    if !DST {
+        return idct4_p(c);
+    }
+    std::array::from_fn(|m| {
+        lin_i16x4!(
+            c; 4;
+            0, DST4[0][m] as i16, 1, DST4[1][m] as i16,
+            2, DST4[2][m] as i16, 3, DST4[3][m] as i16
+        )
+    })
+}
 
-    let c: [int16x4_t; 4] = std::array::from_fn(|k| ld_i16x4(&tmp[k * 4..]));
-    let v = std::array::from_fn(|m| {
-        let acc = vmlal_n_s16(
-            vmlal_n_s16(
-                vmlal_n_s16(
-                    vmull_n_s16(c[0], DST4[0][m] as i16),
-                    c[1],
-                    DST4[1][m] as i16,
-                ),
-                c[2],
-                DST4[2][m] as i16,
-            ),
-            c[3],
-            DST4[3][m] as i16,
-        );
-        vqmovn_s32(vrshlq_s32(acc, shift2))
-    });
-    tr_store_4x4(out, 4, 0, 0, v);
+#[target_feature(enable = "neon")]
+fn inv_transform4_into_neon16<const DST: bool>(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
+    let coeff = &coeff[..16];
+    let out = &mut out[..16];
+    let src = std::array::from_fn(|k| ld_i16x4(&coeff[k * 4..]));
+    let first = transform4::<DST>(src);
+    // Keep the saturated first pass in registers for the horizontal pass.
+    let mid = transpose_4x4(first.map(|v| vqrshrn_n_s32::<7>(v)));
+    let second = transform4::<DST>(mid);
+    let shift = vdupq_n_s32(i32::from(bit_depth) - 20);
+    let v = second.map(|v| vqmovn_s32(vrshlq_s32(v, shift)));
+    // SAFETY: Interleaving four columns writes exactly sixteen samples.
+    unsafe { vst4_s16(out.as_mut_ptr(), int16x4x4_t(v[0], v[1], v[2], v[3])) }
+}
+
+#[inline(never)]
+#[target_feature(enable = "neon")]
+fn inv_transform8_into_neon16(coeff: &[i16], bit_depth: u8, nx: usize, out: &mut [i16]) {
+    let coeff = &coeff[..64];
+    let out = &mut out[..64];
+    // Each transposed vector holds one column of the first pass.
+    let vertical = |x: usize| {
+        let src = std::array::from_fn(|k| ld_i16x4(&coeff[k * 8 + x..]));
+        let raw = idct8_p::<8>(&src);
+        first_pass_rows(&raw)
+    };
+    let left = vertical(0);
+    if nx <= 4 {
+        // Columns 4..8 are zero, so neither pass needs their input.
+        finish_8x8(left, bit_depth, out);
+    } else {
+        let [a, b, c, d] = left;
+        let [e, f, g, h] = vertical(4);
+        finish_8x8([a, b, c, d, e, f, g, h], bit_depth, out);
+    }
+}
+
+#[inline]
+#[target_feature(enable = "neon")]
+fn finish_8x8<const ACTIVE: usize>(columns: [int16x8_t; ACTIVE], bit_depth: u8, out: &mut [i16]) {
+    let top = idct8_p(&columns.map(|v| vget_low_s16(v)));
+    let bottom = idct8_p(&columns.map(|v| vget_high_s16(v)));
+    finish_strip(top, bit_depth, out, 0);
+    finish_strip(bottom, bit_depth, out, 4);
 }
 
 pub(crate) fn inv_transform_into_neon16(
@@ -517,8 +562,8 @@ pub(crate) fn inv_transform_into_neon16(
 ) {
     unsafe {
         match n {
-            4 => inv_dct_n_into_neon_16::<4>(coeff, bit_depth, nx, u64::MAX, out),
-            8 => inv_dct_n_into_neon_16::<8>(coeff, bit_depth, nx, u64::MAX, out),
+            4 => inv_transform4_into_neon16::<false>(coeff, bit_depth, out),
+            8 => inv_transform8_into_neon16(coeff, bit_depth, nx, out),
             16 => inv_dct_n_into_neon_16::<16>(coeff, bit_depth, nx, u64::MAX, out),
             32 => inv_dct_n_into_neon_16::<32>(coeff, bit_depth, nx, u64::MAX, out),
             _ => inv_transform_into_scalar16(coeff, n, bit_depth, nx, out),
@@ -541,13 +586,17 @@ pub(crate) fn inv_transform_coded32_into_neon16(
 }
 
 pub(crate) fn inv_transform_dst_into_neon16(coeff: &[i16], bit_depth: u8, out: &mut [i16]) {
-    unsafe { inv_transform_dst4_into_neon_16(coeff, bit_depth, out) }
+    unsafe { inv_transform4_into_neon16::<true>(coeff, bit_depth, out) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         inv_transform_coded32_into_neon16, inv_transform_dst_into_neon16, inv_transform_into_neon16,
+    };
+
+    use crate::transform::{
+        inv_transform_dst_into_scalar16, inv_transform_into_scalar, inv_transform_into_scalar16,
     };
 
     #[test]
@@ -607,7 +656,69 @@ mod tests {
             }
         }
     }
-    use crate::transform::{inv_transform_dst_into_scalar16, inv_transform_into_scalar16};
+
+    #[test]
+    fn packed_4x4_rounding_and_saturation_match_scalar() {
+        let mut coeff = [0; 16];
+        let mut expected = [0; 16];
+        let mut actual = [0; 16];
+        for (dc, value) in [(62, 0), (63, 1), (-65, 0), (-66, -1)] {
+            coeff[0] = dc;
+            inv_transform_into_neon16(&coeff, 4, 8, 1, &mut actual);
+            assert_eq!(actual, [value; 16], "DC = {dc}");
+        }
+        for pos in 0..16 {
+            coeff.fill(0);
+            for value in [i16::MIN, i16::MAX] {
+                coeff[pos] = value;
+                inv_transform_dst_into_scalar16(&coeff, 8, &mut expected);
+                inv_transform_dst_into_neon16(&coeff, 8, &mut actual);
+                assert_eq!(actual, expected, "DST impulse {pos} = {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_dct_matches_scalar_for_every_active_width() {
+        // Offset both blocks by one sample to exercise unaligned loads/stores.
+        let mut coeff = [0i16; 1025];
+        let mut actual = [12345i16; 1026];
+        let mut wide = [0i32; 1024];
+        let mut expected = [0i32; 1024];
+        for n in [4, 8, 16, 32] {
+            let count = n * n;
+            let src = &mut coeff[1..=count];
+            let reference = &mut expected[..count];
+            for nx in 1..=n {
+                for (i, value) in src.iter_mut().enumerate() {
+                    *value = if i % n < nx {
+                        (i * 7919 + 19937) as i16
+                    } else {
+                        0
+                    };
+                    wide[i] = i32::from(*value);
+                }
+                for depth in [8, 10, 12, 16] {
+                    actual.fill(12345);
+                    let out = &mut actual[1..=count];
+                    // Only 8-bit decoding uses this path. For higher-depth
+                    // stress cases keep the full result until the saturating
+                    // store, since the scalar i16 cast would wrap.
+                    inv_transform_into_scalar(&wide[..count], n, depth, nx, reference);
+                    inv_transform_into_neon16(src, n, depth, nx, out);
+                    for (i, (&got, &value)) in out.iter().zip(reference.iter()).enumerate() {
+                        assert_eq!(
+                            i32::from(got),
+                            value.clamp(-32768, 32767),
+                            "{n}×{n}, {nx} columns, depth {depth}, sample {i}"
+                        );
+                    }
+                    assert_eq!(actual[0], 12345);
+                    assert_eq!(actual[count + 1], 12345);
+                }
+            }
+        }
+    }
 
     #[test]
     fn rounded_i16_neon_transforms_match_scalar() {

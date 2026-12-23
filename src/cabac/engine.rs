@@ -104,16 +104,31 @@ static DECISION_TABLE: [u64; 256] = build_decision_table();
 /// renormalization shift. The 55 bits below `ivlOffset` hold input read ahead.
 const SHIFT: u32 = 55;
 
-/// Bypass bins that one division decodes: with the 9 offset bits they fill 31
+/// Bypass bins decoded together. With the 9 offset bits they fill 31
 /// bits. At least 24 read-ahead bits are available between two operations.
 const PEEK: u32 = 22;
+
+// For normalized ranges d = 256..=511, rounding 2^40 / d up adds less
+// than 2^-9 to the quotient of a 31-bit numerator. This is smaller than
+// 1/d, so truncation is exact. The biggest multiplier is 2^32.
+const RECIP_SHIFT: u32 = 40;
+static BYPASS_RECIP: [u64; 256] = {
+    assert!(PEEK <= 22);
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = (1u64 << RECIP_SHIFT).div_ceil(i as u64 + 256);
+        i += 1;
+    }
+    table
+};
 
 /// CABAC decoder. Feed it EBSP-unescaped slice payload bytes.
 ///
 /// `ivlCurrRange` and `ivlOffset` are kept scaled by `1 << SHIFT` with the
 /// upcoming input bits stored directly below the offset. Renormalization is
 /// then one shift of both registers, input is fetched 32 bits at a time, and a
-/// run of bypass bins is one integer division. Bits past the end of the input
+/// run of bypass bins uses one reciprocal multiply. Bits past the end of the input
 /// read as ones (bitstream stuffing).
 pub(crate) struct CabacDecoder<'a> {
     data: Cow<'a, [u8]>,
@@ -542,7 +557,10 @@ impl BinDecoder<'_> {
     /// one step of a long division, so the whole run is one quotient.
     #[inline(always)]
     fn peek_bypass(&self) -> u32 {
-        (self.value >> (SHIFT - PEEK)) as u32 / (self.range >> SHIFT) as u32
+        let num = self.value >> (SHIFT - PEEK);
+        // Drop the leading one of the normalized nine-bit range.
+        let index = (self.range >> SHIFT) as u8;
+        ((num * BYPASS_RECIP[usize::from(index)]) >> RECIP_SHIFT) as u32
     }
 
     /// Consume the first `n <= PEEK` of the `bins` from [`peek_bypass`](Self::peek_bypass).
@@ -770,6 +788,33 @@ mod tests {
             }
             assert_eq!((entry >> 32) as u8, expected_mps);
             assert_eq!((entry >> 40) as u8, expected_lps);
+        }
+    }
+
+    #[test]
+    fn bypass_quotient_matches_division_at_boundaries() {
+        let dec = CabacDecoder::new_borrowed(&[0; 8]).unwrap();
+        let mut bins = dec.detach();
+        let max = u64::MAX >> (SHIFT - PEEK);
+        for range in 256..=511 {
+            bins.range = range << SHIFT;
+            // Include offsets above the range, possible with corrupt input.
+            let limit = range << PEEK;
+            let last = max / range * range;
+            for num in [
+                0,
+                range - 1,
+                range,
+                range + 1,
+                limit - 1,
+                limit,
+                last - 1,
+                last,
+                max,
+            ] {
+                bins.value = num << (SHIFT - PEEK);
+                assert_eq!(u64::from(bins.peek_bypass()), num / range, "{num}/{range}");
+            }
         }
     }
 

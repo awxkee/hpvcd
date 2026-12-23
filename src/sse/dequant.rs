@@ -33,7 +33,7 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::transform::{
-    DequantParams, ScalingMatrix, TransformSkipParams, dequantize_into_scalar_i16,
+    DequantParams, NarrowDequant, ScalingMatrix, TransformSkipParams, dequantize_into_scalar_i16,
     dequantize_into_scalar_i32, dequantize_scaled_into_scalar_i16,
     dequantize_scaled_into_scalar_i32, dequantize_transform_skip_into_scalar_i16,
     dequantize_transform_skip_into_scalar_i32, dequantize_transform_skip_scaled_into_scalar_i16,
@@ -1254,6 +1254,117 @@ fn dequantize_transform_skip_scaled_into_sse41_16_i64_impl(
     store_i16x8(&mut out[1], _mm_packs_epi32(lo1, hi1));
 }
 
+/// Dequantize eight levels with one 16-bit multiply.
+///
+/// The caller guarantees that every level shifted left by `pre` fits i16, so
+/// the pack and the shift are exact. `factor` holds the multiplier aligned so
+/// that the rounding multiply returns `(level * multiplier + round) >> shift`
+/// with nothing left to clip.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn dequant8_narrow_sse41(levels: &[i32; 8], factor: __m128i, pre: __m128i) -> __m128i {
+    let src = levels.as_chunks::<4>().0;
+    let values = _mm_packs_epi32(load_i32x4(&src[0]), load_i32x4(&src[1]));
+    _mm_mulhrs_epi16(_mm_sll_epi16(values, pre), factor)
+}
+
+#[target_feature(enable = "sse4.1")]
+fn dequantize_narrow_sse41_impl(levels: &[i32], n: usize, plan: NarrowDequant, out: &mut [i16]) {
+    let src = levels[..n * n].as_chunks::<8>().0;
+    let dst = out[..n * n].as_chunks_mut::<8>().0;
+    let factor = _mm_set1_epi16((plan.odd << plan.up) as i16);
+    let pre = _mm_cvtsi32_si128(plan.pre);
+    for (a, b) in src.iter().zip(dst) {
+        store_i16x8(b, dequant8_narrow_sse41(a, factor, pre));
+    }
+}
+
+/// Dequantize a block with a scaling list, one scaling-list row at a time.
+///
+/// `VECS` vectors of eight samples make one transform row, and `REPS`
+/// transform rows share a scaling-list row: each entry of the 8×8 list covers
+/// a 2×2 or 4×4 square in larger transforms, so the factors are built once
+/// for all of them. A 4×4 block is a single unit of two vectors.
+///
+/// Factors are `entry * scale`. `dc_factor` replaces the first one in blocks
+/// that have a DC override.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn dequant_scaled_rows_narrow_sse41<const VECS: usize, const REPS: usize>(
+    src: &[[i32; 8]],
+    dst: &mut [[i16; 8]],
+    coeffs: &[u8; 64],
+    scale: __m128i,
+    dc_factor: i16,
+    pre: __m128i,
+) {
+    // Units of `REPS` transform rows, each of `VECS` vectors.
+    let src = src.as_chunks::<VECS>().0.as_chunks::<REPS>().0;
+    let dst = dst.as_chunks_mut::<VECS>().0.as_chunks_mut::<REPS>().0;
+    for (r, (src, dst)) in src.iter().zip(dst).enumerate() {
+        // Thirty-two entries hold the widest row, split over two registers.
+        let zero = _mm_setzero_si128();
+        let (lo, hi) = if VECS == 2 && REPS == 1 {
+            let entries = coeffs.as_chunks::<16>().0[r].as_ptr();
+            (unsafe { _mm_loadu_si128(entries.cast::<__m128i>()) }, zero)
+        } else {
+            let entries = coeffs.as_chunks::<8>().0[r].as_ptr();
+            let once = unsafe { _mm_loadl_epi64(entries.cast::<__m128i>()) };
+            let twice = _mm_unpacklo_epi8(once, once);
+            match REPS {
+                1 => (once, zero),
+                2 => (twice, zero),
+                _ => (
+                    _mm_unpacklo_epi8(twice, twice),
+                    _mm_unpackhi_epi8(twice, twice),
+                ),
+            }
+        };
+        let wide = [
+            _mm_cvtepu8_epi16(lo),
+            _mm_unpackhi_epi8(lo, zero),
+            _mm_cvtepu8_epi16(hi),
+            _mm_unpackhi_epi8(hi, zero),
+        ];
+        let mut factors = [zero; VECS];
+        for (factor, entries) in factors.iter_mut().zip(wide) {
+            *factor = _mm_mullo_epi16(entries, scale);
+        }
+        for (rep, (src, dst)) in src.iter().zip(dst).enumerate() {
+            let mut factors = factors;
+            if REPS > 1 && r == 0 && rep == 0 {
+                factors[0] = _mm_insert_epi16::<0>(factors[0], i32::from(dc_factor));
+            }
+            for ((a, b), factor) in src.iter().zip(dst).zip(factors) {
+                store_i16x8(b, dequant8_narrow_sse41(a, factor, pre));
+            }
+        }
+    }
+}
+
+#[target_feature(enable = "sse4.1")]
+fn dequantize_scaled_narrow_sse41_impl(
+    levels: &[i32],
+    n: usize,
+    plan: NarrowDequant,
+    scaling: ScalingMatrix<'_>,
+    out: &mut [i16],
+) {
+    let src = levels[..n * n].as_chunks::<8>().0;
+    let dst = out[..n * n].as_chunks_mut::<8>().0;
+    let (coeffs, dc) = scaling.matrix_bytes();
+    // The plan keeps the largest entry times this within i16.
+    let scale = _mm_set1_epi16((plan.odd << plan.up) as i16);
+    let dc_factor = ((i64::from(dc) * plan.odd) << plan.up) as i16;
+    let pre = _mm_cvtsi32_si128(plan.pre);
+    match n {
+        4 => dequant_scaled_rows_narrow_sse41::<2, 1>(src, dst, coeffs, scale, dc_factor, pre),
+        8 => dequant_scaled_rows_narrow_sse41::<1, 1>(src, dst, coeffs, scale, dc_factor, pre),
+        16 => dequant_scaled_rows_narrow_sse41::<2, 2>(src, dst, coeffs, scale, dc_factor, pre),
+        _ => dequant_scaled_rows_narrow_sse41::<4, 4>(src, dst, coeffs, scale, dc_factor, pre),
+    }
+}
+
 pub(crate) fn dequantize_into_sse41(
     levels: &[i32],
     n: usize,
@@ -1283,6 +1394,12 @@ pub(crate) fn dequantize_into_sse41_16(
 ) {
     if !supported_n(n) || !params.simd_i16_range() {
         dequantize_into_scalar_i16(levels, n, params, max_abs_level, out);
+        return;
+    }
+    // Nearly every block takes the narrow path: a level too large for it is
+    // close to the point where the output saturates.
+    if let Some(plan) = params.narrow(None, max_abs_level) {
+        unsafe { dequantize_narrow_sse41_impl(levels, n, plan, out) }
         return;
     }
     if mullo_safe_from_max(max_abs_level, params) {
@@ -1369,6 +1486,10 @@ pub(crate) fn dequantize_scaled_into_sse41_16(
         return;
     }
     let max_coeff = scaling.max_coeff();
+    if let Some(plan) = params.narrow(Some(max_coeff), max_abs_level) {
+        unsafe { dequantize_scaled_narrow_sse41_impl(levels, n, plan, scaling, out) }
+        return;
+    }
     if scaled_mullo_safe_from_max(max_abs_level, params, max_coeff) {
         unsafe { dequantize_scaled_into_sse41_16_impl(levels, n, params, scaling, out) }
     } else if sse_scaled_i64_factor_ok(params, max_coeff) {
@@ -1452,6 +1573,22 @@ pub(crate) fn dequantize_transform_skip_scaled_into_sse41_16(
             scaling,
             max_abs_level,
             out,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dequant16_matches_scalar_for_bounded_levels() {
+        if !std::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        crate::transform::check_dequant16_bounded(
+            dequantize_into_sse41_16,
+            dequantize_scaled_into_sse41_16,
         );
     }
 }
