@@ -52,13 +52,6 @@ pub(super) fn ld_i16x4(src: &[i16]) -> int16x4_t {
 
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) fn st_i16x4(dst: &mut [i16], v: int16x4_t) {
-    debug_assert!(dst.len() >= 4);
-    unsafe { vst1_s16(dst.as_mut_ptr(), v) }
-}
-
-#[inline]
-#[target_feature(enable = "neon")]
 pub(super) fn zero() -> int32x4_t {
     vdupq_n_s32(0)
 }
