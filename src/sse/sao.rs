@@ -34,22 +34,6 @@ use core::arch::x86_64::*;
 
 use crate::sao::{apply_sao_plane_banded_scalar, apply_sao_plane_scalar};
 
-#[inline(always)]
-fn sao_max_value_sse41(bd: u8) -> Option<i32> {
-    1u32.checked_shl(bd as u32)
-        .map(|v| v.saturating_sub(1) as i32)
-}
-
-#[inline(always)]
-fn dst_row_base_sse41(y: usize, w: usize, band_y0: usize) -> Option<usize> {
-    y.checked_sub(band_y0).and_then(|yy| yy.checked_mul(w))
-}
-
-#[inline(always)]
-fn src_row_base_sse41(y: usize, w: usize) -> Option<usize> {
-    y.checked_mul(w)
-}
-
 #[inline]
 #[target_feature(enable = "sse4.1")]
 fn shr_epi32_sse41(v: __m128i, shift: u8) -> __m128i {
@@ -134,240 +118,6 @@ fn band_offset_tail8_inplace_sse41(
     let out = band_offset8_sse41(&tmp, &tmp, offsets, band_pos, shift, zero, max);
     store_u16x8(&mut tmp, out);
     dst.copy_from_slice(&tmp[..len]);
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn edge_offset4_sse41(
-    samples: __m128i,
-    n1: __m128i,
-    n2: __m128i,
-    valid: __m128i,
-    offsets: &[i32; 4],
-    zero: __m128i,
-    max: __m128i,
-) -> (__m128i, __m128i) {
-    let gt1 = _mm_cmpgt_epi32(samples, n1);
-    let lt1 = _mm_cmpgt_epi32(n1, samples);
-    let eq1 = _mm_cmpeq_epi32(samples, n1);
-    let gt2 = _mm_cmpgt_epi32(samples, n2);
-    let lt2 = _mm_cmpgt_epi32(n2, samples);
-    let eq2 = _mm_cmpeq_epi32(samples, n2);
-
-    let m0 = _mm_and_si128(lt1, lt2);
-    let m1 = _mm_or_si128(_mm_and_si128(lt1, eq2), _mm_and_si128(lt2, eq1));
-    let m3 = _mm_or_si128(_mm_and_si128(gt1, eq2), _mm_and_si128(gt2, eq1));
-    let m4 = _mm_and_si128(gt1, gt2);
-
-    let mut off = zero;
-    off = _mm_blendv_epi8(off, _mm_set1_epi32(offsets[0]), m0);
-    off = _mm_blendv_epi8(off, _mm_set1_epi32(offsets[1]), m1);
-    off = _mm_blendv_epi8(off, _mm_set1_epi32(offsets[2]), m3);
-    off = _mm_blendv_epi8(off, _mm_set1_epi32(offsets[3]), m4);
-
-    let mut active = zero;
-    if offsets[0] != 0 {
-        active = _mm_or_si128(active, m0);
-    }
-    if offsets[1] != 0 {
-        active = _mm_or_si128(active, m1);
-    }
-    if offsets[2] != 0 {
-        active = _mm_or_si128(active, m3);
-    }
-    if offsets[3] != 0 {
-        active = _mm_or_si128(active, m4);
-    }
-    let v = _mm_add_epi32(samples, off);
-    (
-        _mm_min_epi32(_mm_max_epi32(v, zero), max),
-        _mm_and_si128(active, valid),
-    )
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-#[allow(clippy::too_many_arguments)]
-fn edge_offset8_masked_sse41(
-    dst: &[u16; 8],
-    samples: &[u16; 8],
-    n1: &[u16; 8],
-    n2: &[u16; 8],
-    valid: &[u16; 8],
-    offsets: &[i32; 4],
-    zero: __m128i,
-    max: __m128i,
-) -> __m128i {
-    let old = unsafe { _mm_loadu_si128(dst.as_ptr().cast::<__m128i>()) };
-    let s = unsafe { _mm_loadu_si128(samples.as_ptr().cast::<__m128i>()) };
-    let a = unsafe { _mm_loadu_si128(n1.as_ptr().cast::<__m128i>()) };
-    let b = unsafe { _mm_loadu_si128(n2.as_ptr().cast::<__m128i>()) };
-    let v = unsafe { _mm_loadu_si128(valid.as_ptr().cast::<__m128i>()) };
-
-    let s_lo = _mm_cvtepu16_epi32(s);
-    let s_hi = _mm_unpackhi_epi16(s, _mm_setzero_si128());
-    let a_lo = _mm_cvtepu16_epi32(a);
-    let a_hi = _mm_unpackhi_epi16(a, _mm_setzero_si128());
-    let b_lo = _mm_cvtepu16_epi32(b);
-    let b_hi = _mm_unpackhi_epi16(b, _mm_setzero_si128());
-    let v_lo = _mm_cvtepu16_epi32(v);
-    let v_hi = _mm_unpackhi_epi16(v, _mm_setzero_si128());
-    let valid_lo = _mm_cmpgt_epi32(v_lo, zero);
-    let valid_hi = _mm_cmpgt_epi32(v_hi, zero);
-
-    let (lo, mlo) = edge_offset4_sse41(s_lo, a_lo, b_lo, valid_lo, offsets, zero, max);
-    let (hi, mhi) = edge_offset4_sse41(s_hi, a_hi, b_hi, valid_hi, offsets, zero, max);
-    let out = _mm_packus_epi32(lo, hi);
-    let mask = _mm_packs_epi32(mlo, mhi);
-    _mm_blendv_epi8(old, out, mask)
-}
-
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn edge_offset8_sse41(
-    dst: &[u16; 8],
-    samples: &[u16; 8],
-    n1: &[u16; 8],
-    n2: &[u16; 8],
-    offsets: &[i32; 4],
-    zero: __m128i,
-    max: __m128i,
-) -> __m128i {
-    let valid = [1u16; 8];
-    edge_offset8_masked_sse41(dst, samples, n1, n2, &valid, offsets, zero, max)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn edge_offset_tail8_sse41(
-    dst: &mut [u16],
-    src: &[u16],
-    w: usize,
-    h: usize,
-    y: usize,
-    x0: usize,
-    dx: i32,
-    dy: i32,
-    offsets: &[i32; 4],
-    zero: __m128i,
-    max: __m128i,
-) {
-    debug_assert!(dst.len() <= 8);
-    if dst.is_empty() {
-        return;
-    }
-
-    let mut d = [0u16; 8];
-    let mut s = [0u16; 8];
-    let mut n1 = [0u16; 8];
-    let mut n2 = [0u16; 8];
-    let mut valid = [0u16; 8];
-    let Some(src_base) = src_row_base_sse41(y, w) else {
-        return;
-    };
-
-    for lane in 0..dst.len() {
-        let x = x0 + lane;
-        let sample = src.get(src_base + x).copied().unwrap_or(0);
-        let x1 = x as i32 + dx;
-        let y1 = y as i32 + dy;
-        let x2 = x as i32 - dx;
-        let y2 = y as i32 - dy;
-        let ok1 = x1 >= 0 && y1 >= 0 && (x1 as usize) < w && (y1 as usize) < h;
-        let ok2 = x2 >= 0 && y2 >= 0 && (x2 as usize) < w && (y2 as usize) < h;
-        d[lane] = dst[lane];
-        s[lane] = sample;
-        if ok1 && ok2 {
-            n1[lane] = src[y1 as usize * w + x1 as usize];
-            n2[lane] = src[y2 as usize * w + x2 as usize];
-            valid[lane] = 1;
-        } else {
-            n1[lane] = sample;
-            n2[lane] = sample;
-        }
-    }
-
-    let out = edge_offset8_masked_sse41(&d, &s, &n1, &n2, &valid, offsets, zero, max);
-    let mut tmp = [0u16; 8];
-    store_u16x8(&mut tmp, out);
-    let len = dst.len();
-    dst.copy_from_slice(&tmp[..len]);
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn edge_offset_segment_tail_sse41(
-    dst_plane: &mut [u16],
-    src: &[u16],
-    w: usize,
-    h: usize,
-    band_y0: usize,
-    y: usize,
-    x0: usize,
-    x_end: usize,
-    dx: i32,
-    dy: i32,
-    offsets: &[i32; 4],
-    zero: __m128i,
-    max: __m128i,
-) {
-    if x_end <= x0 {
-        return;
-    }
-    let Some(dst_base) = dst_row_base_sse41(y, w, band_y0) else {
-        return;
-    };
-    let mut x = x0;
-    while x < x_end {
-        let len = (x_end - x).min(8);
-        let Some(dst_tail) = dst_plane.get_mut(dst_base + x..dst_base + x + len) else {
-            return;
-        };
-        edge_offset_tail8_sse41(dst_tail, src, w, h, y, x, dx, dy, offsets, zero, max);
-        x += len;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn apply_sao_edge_offset_horizontal_sse41_impl(
-    dst: &mut [u16],
-    src: &[u16],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    x_end: usize,
-    y_end: usize,
-    offsets: &[i32; 4],
-    bd: u8,
-) {
-    apply_sao_edge_offset_horizontal_banded_sse41_impl(
-        dst, src, w, h, 0, x0, y0, x_end, y_end, offsets, bd,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn apply_sao_edge_offset_vertical_sse41_impl(
-    dst: &mut [u16],
-    src: &[u16],
-    w: usize,
-    h: usize,
-    x0: usize,
-    y0: usize,
-    x_end: usize,
-    y_end: usize,
-    offsets: &[i32; 4],
-    bd: u8,
-) {
-    apply_sao_edge_offset_vertical_banded_sse41_impl(
-        dst, src, w, h, 0, x0, y0, x_end, y_end, offsets, bd,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -503,6 +253,143 @@ pub(crate) fn apply_sao_band_offset_banded_inplace_sse41(
     }
 }
 
+/// Apply one set of edge offsets to eight centres with both neighbours
+/// available.
+///
+/// `plus` and `minus` map `sign(s - n1) + sign(s - n2) + 2` to the magnitude
+/// of that class's offset when it is positive and when it is negative. A zero
+/// offset leaves the destination unchanged, as in the scalar path, even when
+/// the destination differs from the source picture.
+#[inline]
+#[target_feature(enable = "sse4.1")]
+fn edge_offset8_sse41(
+    dst: &mut [u16; 8],
+    samples: &[u16; 8],
+    n1: &[u16; 8],
+    n2: &[u16; 8],
+    plus: __m128i,
+    minus: __m128i,
+    max: __m128i,
+) {
+    let load = |v: &[u16; 8]| unsafe { _mm_loadu_si128(v.as_ptr().cast::<__m128i>()) };
+    // There is no unsigned 16-bit comparison: flip the top bit of each side.
+    let bias = _mm_set1_epi16(i16::MIN);
+    let s = load(samples);
+    let old = load(dst);
+    let c = _mm_xor_si128(s, bias);
+    let a = _mm_xor_si128(load(n1), bias);
+    let b = _mm_xor_si128(load(n2), bias);
+
+    // Each true comparison is -1, so a difference of two is the sign of
+    // `s - neighbour`. The class index goes in the low byte of each lane.
+    // Bit 7 of the high byte makes the byte shuffle return zero there, which
+    // widens the looked-up byte to the 16-bit lane.
+    let sa = _mm_sub_epi16(_mm_cmpgt_epi16(a, c), _mm_cmpgt_epi16(c, a));
+    let sb = _mm_sub_epi16(_mm_cmpgt_epi16(b, c), _mm_cmpgt_epi16(c, b));
+    let idx = _mm_add_epi16(_mm_add_epi16(sa, sb), _mm_set1_epi16(0x8002u16 as i16));
+    let plus = _mm_shuffle_epi8(plus, idx);
+    let minus = _mm_shuffle_epi8(minus, idx);
+
+    // One of the two magnitudes is zero. Saturating both ways clips at zero
+    // and at 65535 for any sample value; `max` then clips to the bit depth.
+    let out = _mm_subs_epu16(_mm_adds_epu16(s, plus), minus);
+    let out = _mm_min_epu16(out, max);
+    let unchanged = _mm_cmpeq_epi16(_mm_or_si128(plus, minus), _mm_setzero_si128());
+    store_u16x8(dst, _mm_blendv_epi8(out, old, unchanged));
+}
+
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "sse4.1")]
+fn apply_sao_edge_offset_sse41_impl(
+    dst: &mut [u16],
+    src: &[u16],
+    w: usize,
+    h: usize,
+    band_y0: usize,
+    x0: usize,
+    y0: usize,
+    x_end: usize,
+    y_end: usize,
+    offsets: &[i32; 4],
+    eo_class: u8,
+    bd: u8,
+) {
+    // A missing neighbour makes the centre ineligible. Clip only at picture
+    // edges. An adjacent CTB or band can still supply either neighbour.
+    let dx = usize::from(eo_class != 1);
+    let dy = usize::from(eo_class != 0);
+    let x0 = x0.max(dx);
+    let x_end = x_end.min(w.saturating_sub(dx));
+    let y0 = y0.max(dy).max(band_y0);
+    let y_end = y_end.min(h.saturating_sub(dy));
+    if x_end <= x0 || y_end <= y0 || *offsets == [0; 4] {
+        return;
+    }
+    let len = x_end - x0;
+    // The tables hold offset magnitudes as bytes. HEVC offsets stay within
+    // 124 up to 12-bit samples; range-extension scaling can exceed a byte
+    // only above that.
+    if len < 8 || bd > 16 || offsets.iter().any(|v| v.unsigned_abs() > 255) {
+        return apply_sao_plane_banded_scalar(
+            dst, src, w, h, band_y0, x0, y0, x_end, y_end, 2, offsets, 0, eo_class, bd,
+        );
+    }
+    // Indexed by `sign + sign + 2`: two classes below the centre value, none,
+    // two above.
+    let by_class = [offsets[0], offsets[1], 0, offsets[2], offsets[3]];
+    let mut plus = [0u8; 16];
+    let mut minus = [0u8; 16];
+    for (i, offset) in by_class.into_iter().enumerate() {
+        plus[i] = offset.max(0) as u8;
+        minus[i] = (-offset).max(0) as u8;
+    }
+    let plus = unsafe { _mm_loadu_si128(plus.as_ptr().cast::<__m128i>()) };
+    let minus = unsafe { _mm_loadu_si128(minus.as_ptr().cast::<__m128i>()) };
+    let max = _mm_set1_epi16(((1u32 << bd) - 1) as u16 as i16);
+    let step = match eo_class {
+        0 => 1,
+        1 => w,
+        2 => w + 1,
+        _ => w - 1,
+    };
+    for y in y0..y_end {
+        let src_base = y * w + x0;
+        let dst_base = (y - band_y0) * w + x0;
+        let (Some(mid), Some(a), Some(b), Some(row)) = (
+            src.get(src_base..src_base + len),
+            src.get(src_base - step..src_base - step + len),
+            src.get(src_base + step..src_base + step + len),
+            dst.get_mut(dst_base..dst_base + len),
+        ) else {
+            continue;
+        };
+
+        let (dst8, tail) = row.as_chunks_mut::<8>();
+        let has_tail = !tail.is_empty();
+        for (((d, s), n1), n2) in dst8
+            .iter_mut()
+            .zip(mid.as_chunks::<8>().0)
+            .zip(a.as_chunks::<8>().0)
+            .zip(b.as_chunks::<8>().0)
+        {
+            edge_offset8_sse41(d, s, n1, n2, plus, minus, max);
+        }
+        if has_tail {
+            // Replaying the last full vector is exact. Source and neighbours
+            // are immutable, and lanes with no offset preserve the old value.
+            edge_offset8_sse41(
+                row.last_chunk_mut::<8>().unwrap(),
+                mid.last_chunk::<8>().unwrap(),
+                a.last_chunk::<8>().unwrap(),
+                b.last_chunk::<8>().unwrap(),
+                plus,
+                minus,
+                max,
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_sao_plane_sse41(
     dst: &mut [u16],
@@ -524,317 +411,17 @@ pub(crate) fn apply_sao_plane_sse41(
     }
 
     unsafe {
-        match (type_idx, eo_class) {
-            (1, _) => apply_sao_band_offset_sse41_impl(
+        match type_idx {
+            1 => apply_sao_band_offset_sse41_impl(
                 dst, src, w, x0, y0, x_end, y_end, offsets, band_pos, bd,
             ),
-            (2, 0) => apply_sao_edge_offset_horizontal_sse41_impl(
-                dst, src, w, h, x0, y0, x_end, y_end, offsets, bd,
-            ),
-            (2, 1) => apply_sao_edge_offset_vertical_sse41_impl(
-                dst, src, w, h, x0, y0, x_end, y_end, offsets, bd,
-            ),
-            (2, _) => apply_sao_edge_offset_diagonal_sse41_impl(
+            2 => apply_sao_edge_offset_sse41_impl(
                 dst, src, w, h, 0, x0, y0, x_end, y_end, offsets, eo_class, bd,
             ),
             _ => apply_sao_plane_scalar(
                 dst, src, w, h, x0, y0, x_end, y_end, type_idx, offsets, band_pos, eo_class, bd,
             ),
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn apply_sao_edge_offset_horizontal_banded_sse41_impl(
-    dst_band: &mut [u16],
-    src_full: &[u16],
-    w: usize,
-    h: usize,
-    band_y0: usize,
-    x0: usize,
-    y0: usize,
-    x_end: usize,
-    y_end: usize,
-    offsets: &[i32; 4],
-    bd: u8,
-) {
-    if w == 0 || x_end <= x0 || y_end <= y0 || y_end <= band_y0 {
-        return;
-    }
-    let Some(max_val) = sao_max_value_sse41(bd) else {
-        return;
-    };
-    let max = _mm_set1_epi32(max_val);
-    let zero = _mm_setzero_si128();
-    let vec_x0 = x0.max(1);
-    let vec_x1 = x_end.min(w.saturating_sub(1));
-
-    if vec_x0 >= vec_x1 {
-        for y in y0..y_end {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, x_end, 1, 0, offsets, zero, max,
-            );
-        }
-        return;
-    }
-
-    for y in y0..y_end {
-        if x0 < vec_x0 {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, vec_x0, 1, 0, offsets, zero, max,
-            );
-        }
-        if vec_x0 < vec_x1 {
-            let Some(src_base) = src_row_base_sse41(y, w) else {
-                continue;
-            };
-            let Some(dst_base) = dst_row_base_sse41(y, w, band_y0) else {
-                continue;
-            };
-            let mid_range = src_base + vec_x0..src_base + vec_x1;
-            let left_range = src_base + vec_x0 - 1..src_base + vec_x1 - 1;
-            let right_range = src_base + vec_x0 + 1..src_base + vec_x1 + 1;
-            let dst_range = dst_base + vec_x0..dst_base + vec_x1;
-            let (Some(src_mid), Some(src_left), Some(src_right), Some(dst_mid)) = (
-                src_full.get(mid_range),
-                src_full.get(left_range),
-                src_full.get(right_range),
-                dst_band.get_mut(dst_range),
-            ) else {
-                continue;
-            };
-
-            let (mid8, mid_tail) = src_mid.as_chunks::<8>();
-            let (left8, _) = src_left.as_chunks::<8>();
-            let (right8, _) = src_right.as_chunks::<8>();
-            let (dst8, dst_tail) = dst_mid.as_chunks_mut::<8>();
-            for (((s, l), r), d) in mid8
-                .iter()
-                .zip(left8.iter())
-                .zip(right8.iter())
-                .zip(dst8.iter_mut())
-            {
-                let out = edge_offset8_sse41(d, s, r, l, offsets, zero, max);
-                store_u16x8(d, out);
-            }
-            if !mid_tail.is_empty() {
-                let tail_x0 = vec_x0 + mid8.len() * 8;
-                edge_offset_tail8_sse41(
-                    dst_tail, src_full, w, h, y, tail_x0, 1, 0, offsets, zero, max,
-                );
-            }
-        }
-        if vec_x1 < x_end {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, vec_x1, x_end, 1, 0, offsets, zero, max,
-            );
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn apply_sao_edge_offset_vertical_banded_sse41_impl(
-    dst_band: &mut [u16],
-    src_full: &[u16],
-    w: usize,
-    h: usize,
-    band_y0: usize,
-    x0: usize,
-    y0: usize,
-    x_end: usize,
-    y_end: usize,
-    offsets: &[i32; 4],
-    bd: u8,
-) {
-    if w == 0 || x_end <= x0 || y_end <= y0 || y_end <= band_y0 {
-        return;
-    }
-    let Some(max_val) = sao_max_value_sse41(bd) else {
-        return;
-    };
-    let max = _mm_set1_epi32(max_val);
-    let zero = _mm_setzero_si128();
-    let vec_y0 = y0.max(1);
-    let vec_y1 = y_end.min(h.saturating_sub(1));
-
-    if vec_y0 >= vec_y1 {
-        for y in y0..y_end {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, x_end, 0, 1, offsets, zero, max,
-            );
-        }
-        return;
-    }
-
-    for y in y0..vec_y0.min(y_end) {
-        edge_offset_segment_tail_sse41(
-            dst_band, src_full, w, h, band_y0, y, x0, x_end, 0, 1, offsets, zero, max,
-        );
-    }
-
-    for y in vec_y0..vec_y1 {
-        let above = (y - 1) * w;
-        let row = y * w;
-        let below = (y + 1) * w;
-        let Some(dst_base) = dst_row_base_sse41(y, w, band_y0) else {
-            continue;
-        };
-        let row_range = row + x0..row + x_end;
-        let above_range = above + x0..above + x_end;
-        let below_range = below + x0..below + x_end;
-        let dst_range = dst_base + x0..dst_base + x_end;
-        let (Some(src_row), Some(src_above), Some(src_below), Some(dst_row)) = (
-            src_full.get(row_range),
-            src_full.get(above_range),
-            src_full.get(below_range),
-            dst_band.get_mut(dst_range),
-        ) else {
-            continue;
-        };
-
-        let (src8, src_tail) = src_row.as_chunks::<8>();
-        let (above8, _) = src_above.as_chunks::<8>();
-        let (below8, _) = src_below.as_chunks::<8>();
-        let (dst8, dst_tail) = dst_row.as_chunks_mut::<8>();
-        for (((s, a), b), d) in src8
-            .iter()
-            .zip(above8.iter())
-            .zip(below8.iter())
-            .zip(dst8.iter_mut())
-        {
-            let out = edge_offset8_sse41(d, s, b, a, offsets, zero, max);
-            store_u16x8(d, out);
-        }
-        if !src_tail.is_empty() {
-            let tail_x0 = x0 + src8.len() * 8;
-            edge_offset_tail8_sse41(
-                dst_tail, src_full, w, h, y, tail_x0, 0, 1, offsets, zero, max,
-            );
-        }
-    }
-
-    for y in vec_y1.max(y0)..y_end {
-        edge_offset_segment_tail_sse41(
-            dst_band, src_full, w, h, band_y0, y, x0, x_end, 0, 1, offsets, zero, max,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-#[target_feature(enable = "sse4.1")]
-fn apply_sao_edge_offset_diagonal_sse41_impl(
-    dst_band: &mut [u16],
-    src_full: &[u16],
-    w: usize,
-    h: usize,
-    band_y0: usize,
-    x0: usize,
-    y0: usize,
-    x_end: usize,
-    y_end: usize,
-    offsets: &[i32; 4],
-    eo_class: u8,
-    bd: u8,
-) {
-    if w == 0 || x_end <= x0 || y_end <= y0 || y_end <= band_y0 {
-        return;
-    }
-    let Some(max_val) = sao_max_value_sse41(bd) else {
-        return;
-    };
-    let max = _mm_set1_epi32(max_val);
-    let zero = _mm_setzero_si128();
-    let dy = if eo_class == 2 { 1 } else { -1 };
-    let vec_y0 = y0.max(1);
-    let vec_y1 = y_end.min(h.saturating_sub(1));
-    let vec_x0 = x0.max(1);
-    let vec_x1 = x_end.min(w.saturating_sub(1));
-
-    if vec_y0 >= vec_y1 {
-        for y in y0..y_end {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, x_end, 1, dy, offsets, zero, max,
-            );
-        }
-        return;
-    }
-
-    for y in y0..vec_y0.min(y_end) {
-        edge_offset_segment_tail_sse41(
-            dst_band, src_full, w, h, band_y0, y, x0, x_end, 1, dy, offsets, zero, max,
-        );
-    }
-
-    for y in vec_y0..vec_y1 {
-        if vec_x0 >= vec_x1 {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, x_end, 1, dy, offsets, zero, max,
-            );
-            continue;
-        }
-        if x0 < vec_x0 {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, x0, vec_x0, 1, dy, offsets, zero, max,
-            );
-        }
-        if vec_x0 < vec_x1 {
-            let n1_y = (y as i32 + dy) as usize;
-            let n2_y = (y as i32 - dy) as usize;
-            let row = y * w;
-            let n1_base = n1_y * w;
-            let n2_base = n2_y * w;
-            let Some(dst_base) = dst_row_base_sse41(y, w, band_y0) else {
-                continue;
-            };
-            let row_range = row + vec_x0..row + vec_x1;
-            let n1_range = n1_base + vec_x0 + 1..n1_base + vec_x1 + 1;
-            let n2_range = n2_base + vec_x0 - 1..n2_base + vec_x1 - 1;
-            let dst_range = dst_base + vec_x0..dst_base + vec_x1;
-            let (Some(src_row), Some(src_n1), Some(src_n2), Some(dst_row)) = (
-                src_full.get(row_range),
-                src_full.get(n1_range),
-                src_full.get(n2_range),
-                dst_band.get_mut(dst_range),
-            ) else {
-                continue;
-            };
-
-            let (src8, src_tail) = src_row.as_chunks::<8>();
-            let (n1_8, _) = src_n1.as_chunks::<8>();
-            let (n2_8, _) = src_n2.as_chunks::<8>();
-            let (dst8, dst_tail) = dst_row.as_chunks_mut::<8>();
-            for (((s, a), b), d) in src8
-                .iter()
-                .zip(n1_8.iter())
-                .zip(n2_8.iter())
-                .zip(dst8.iter_mut())
-            {
-                let out = edge_offset8_sse41(d, s, a, b, offsets, zero, max);
-                store_u16x8(d, out);
-            }
-            if !src_tail.is_empty() {
-                let tail_x0 = vec_x0 + src8.len() * 8;
-                edge_offset_tail8_sse41(
-                    dst_tail, src_full, w, h, y, tail_x0, 1, dy, offsets, zero, max,
-                );
-            }
-        }
-        if vec_x1 < x_end {
-            edge_offset_segment_tail_sse41(
-                dst_band, src_full, w, h, band_y0, y, vec_x1, x_end, 1, dy, offsets, zero, max,
-            );
-        }
-    }
-
-    for y in vec_y1.max(y0)..y_end {
-        edge_offset_segment_tail_sse41(
-            dst_band, src_full, w, h, band_y0, y, x0, x_end, 1, dy, offsets, zero, max,
-        );
     }
 }
 
@@ -927,21 +514,116 @@ pub(crate) fn apply_sao_plane_banded_sse41(
             1 => apply_sao_band_offset_banded_sse41_impl(
                 dst_band, src_full, w, band_y0, x0, y0, x_end, y_end, offsets, band_pos, bd,
             ),
-            2 => match eo_class {
-                0 => apply_sao_edge_offset_horizontal_banded_sse41_impl(
-                    dst_band, src_full, w, h, band_y0, x0, y0, x_end, y_end, offsets, bd,
-                ),
-                1 => apply_sao_edge_offset_vertical_banded_sse41_impl(
-                    dst_band, src_full, w, h, band_y0, x0, y0, x_end, y_end, offsets, bd,
-                ),
-                _ => apply_sao_edge_offset_diagonal_sse41_impl(
-                    dst_band, src_full, w, h, band_y0, x0, y0, x_end, y_end, offsets, eo_class, bd,
-                ),
-            },
+            2 => apply_sao_edge_offset_sse41_impl(
+                dst_band, src_full, w, h, band_y0, x0, y0, x_end, y_end, offsets, eo_class, bd,
+            ),
             _ => apply_sao_plane_banded_scalar(
                 dst_band, src_full, w, h, band_y0, x0, y0, x_end, y_end, type_idx, offsets,
                 band_pos, eo_class, bd,
             ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_offsets_match_scalar_at_picture_and_band_edges() {
+        if !std::is_x86_feature_detected!("sse4.1") {
+            return;
+        }
+        for bd in [8, 10, 12, 16] {
+            let max = ((1u32 << bd) - 1) as u16;
+            // Rows of fewer than eight samples, and of eight or more with
+            // and without a tail.
+            for (w, h) in [
+                (1usize, 1usize),
+                (8, 3),
+                (10, 9),
+                (13, 6),
+                (17, 13),
+                (18, 4),
+                (26, 5),
+                (33, 12),
+                (34, 3),
+                (64, 19),
+                (70, 4),
+            ] {
+                let src: Vec<_> = (0..w * h)
+                    .map(|i| {
+                        let x = i % w;
+                        let y = i / w;
+                        match (x / 2 + y / 3) % 5 {
+                            0 => 0,
+                            1 => max,
+                            2 => max / 2,
+                            _ => ((x * 31 + y * 57 + x * y * 97) as u16) & max,
+                        }
+                    })
+                    .collect();
+                for eo_class in 0..4 {
+                    for offsets in [
+                        [124, 16, -8, -124],
+                        [255, 1, -1, -255],
+                        [-7, 0, 0, 5],
+                        [0, 3, -7, 0],
+                        [0; 4],
+                        [256, 2, -3, -256],
+                    ] {
+                        for (x0, y0, x_end, y_end) in [
+                            (0, 0, w, h),
+                            (2, 1, w.saturating_sub(3), h.saturating_sub(1)),
+                        ] {
+                            if x0 >= x_end || y0 >= y_end {
+                                continue;
+                            }
+                            // A different initial destination exposes writes to
+                            // inactive lanes, including repeated tail samples.
+                            let mut expected = vec![u16::MAX; src.len()];
+                            let mut actual = expected.clone();
+                            apply_sao_plane_scalar(
+                                &mut expected,
+                                &src,
+                                w,
+                                h,
+                                x0,
+                                y0,
+                                x_end,
+                                y_end,
+                                2,
+                                &offsets,
+                                0,
+                                eo_class,
+                                bd,
+                            );
+                            apply_sao_plane_sse41(
+                                &mut actual,
+                                &src,
+                                w,
+                                h,
+                                x0,
+                                y0,
+                                x_end,
+                                y_end,
+                                2,
+                                &offsets,
+                                0,
+                                eo_class,
+                                bd,
+                            );
+                            assert_eq!(actual, expected, "{w}x{h} bd {bd} class {eo_class}");
+                            let mut band = vec![u16::MAX; (y_end - y0) * w];
+                            apply_sao_plane_banded_sse41(
+                                &mut band, &src, w, h, y0, x0, y0, x_end, y_end, 2, &offsets, 0,
+                                eo_class, bd,
+                            );
+                            assert_eq!(band, &expected[y0 * w..y_end * w]);
+                        }
+                    }
+                }
+            }
         }
     }
 }

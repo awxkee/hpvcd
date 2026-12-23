@@ -1823,11 +1823,76 @@ struct GridCtx<'a> {
     color_enc: &'a Cicp,
     cols: usize,
     out_w: usize,
+    out_h: usize,
+    /// Rotate while stitching: clockwise for `Some(true)`, counterclockwise
+    /// for `Some(false)`. `None` leaves orientation to the full-frame path.
+    rotate_cw: Option<bool>,
     tile_w: usize,
     tile_h: usize,
     tile_crop_left: usize,
     tile_crop_top: usize,
     channels: usize,
+}
+
+/// Each output row corresponds to one source column. Keep jobs in source
+/// tile order, with their segments in destination row order. A clipped bottom
+/// tile becomes the leftmost segment for a clockwise rotation.
+fn split_rotated_tile_segments<T>(
+    plane: &mut [T],
+    w: usize,
+    h: usize,
+    tw: usize,
+    th: usize,
+    channels: usize,
+    clockwise: bool,
+) -> Vec<Vec<&mut [T]>> {
+    let cols = w.div_ceil(tw);
+    let rows = h.div_ceil(th);
+    let mut tiles: Vec<_> = (0..cols * rows)
+        .map(|i| Vec::with_capacity(tw.min(w - (i % cols) * tw)))
+        .collect();
+    let span = th.min(h) * channels;
+    for (oy, line) in plane.chunks_exact_mut(h * channels).enumerate() {
+        if clockwise {
+            let col = oy / tw;
+            for (row, segment) in line.rchunks_mut(span).enumerate() {
+                tiles[row * cols + col].push(segment);
+            }
+        } else {
+            let col = (w - 1 - oy) / tw;
+            for (row, segment) in line.chunks_mut(span).enumerate() {
+                tiles[row * cols + col].push(segment);
+            }
+        }
+    }
+    tiles
+}
+
+/// Transpose a tightly packed, already clipped tile into its final position.
+fn stitch_rotated<T: Copy, const C: usize>(src: &[T], rows: &mut [&mut [T]], clockwise: bool) {
+    const BLOCK: usize = 32;
+    let w = rows.len();
+    let h = rows[0].len() / C;
+    let src = &src.as_chunks::<C>().0[..w * h];
+    for (band, lines) in rows.chunks_mut(BLOCK).enumerate() {
+        for x in (0..h).step_by(BLOCK) {
+            let end = (x + BLOCK).min(h);
+            for (r, line) in lines.iter_mut().enumerate() {
+                let oy = band * BLOCK + r;
+                let dst = &mut line.as_chunks_mut::<C>().0[x..end];
+                if clockwise {
+                    for (i, pixel) in dst.iter_mut().enumerate() {
+                        *pixel = src[(h - 1 - x - i) * w + oy];
+                    }
+                } else {
+                    let sx = w - 1 - oy;
+                    for (i, pixel) in dst.iter_mut().enumerate() {
+                        *pixel = src[(x + i) * w + sx];
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Decode grid tile `tile_idx`, convert it to RGB/luma and copy it into its
@@ -1872,10 +1937,17 @@ fn stitch_grid_tile<T: Copy>(
         return Ok(());
     };
 
+    // The rotated segments describe the visible tile with its axes swapped.
+    // Clip before rotating so padding never reaches the top or left edge.
+    let (tw, th) = if ctx.rotate_cw.is_some() {
+        (out_rows.len(), out_rows[0].len() / ctx.channels)
+    } else {
+        (ctx.tile_w, ctx.tile_h)
+    };
     let tile_buf = yuv::yuv_to_rgb_window_with_color_pool(
         &yuv,
-        ctx.tile_w,
-        ctx.tile_h,
+        tw,
+        th,
         ctx.tile_crop_left,
         ctx.tile_crop_top,
         ctx.color_enc,
@@ -1884,6 +1956,14 @@ fn stitch_grid_tile<T: Copy>(
     let Some(src) = pick(&tile_buf) else {
         return Ok(());
     };
+    if let Some(clockwise) = ctx.rotate_cw {
+        if ctx.channels == 3 {
+            stitch_rotated::<T, 3>(src, out_rows, clockwise);
+        } else {
+            stitch_rotated::<T, 1>(src, out_rows, clockwise);
+        }
+        return Ok(());
+    }
     let src_stride = ctx.tile_w * ctx.channels;
     for (y, dst) in out_rows.iter_mut().enumerate() {
         let src_start = y * src_stride;
@@ -1902,14 +1982,26 @@ fn fill_grid_tiles<T: Copy + Default + Send>(
     pick: &(dyn Fn(&ImageBuffer) -> Option<&[T]> + Sync),
 ) -> Result<Vec<T>, DecodeError> {
     let mut output = try_vec![T::default(); total, "grid RGB output"];
-    let tiles = split_tile_segments(
-        &mut output,
-        ctx.out_w * ctx.channels,
-        ctx.tile_w * ctx.channels,
-        ctx.tile_h,
-        ctx.cols,
-        rows,
-    );
+    let tiles = if let Some(clockwise) = ctx.rotate_cw {
+        split_rotated_tile_segments(
+            &mut output,
+            ctx.out_w,
+            ctx.out_h,
+            ctx.tile_w,
+            ctx.tile_h,
+            ctx.channels,
+            clockwise,
+        )
+    } else {
+        split_tile_segments(
+            &mut output,
+            ctx.out_w * ctx.channels,
+            ctx.tile_w * ctx.channels,
+            ctx.tile_h,
+            ctx.cols,
+            rows,
+        )
+    };
     for_each_job(Some(decoder.pool()), tiles, |tile_idx, mut out_rows| {
         stitch_grid_tile(ctx, tile_idx, &mut out_rows, pick)
     })?;
@@ -2020,6 +2112,24 @@ fn decode_grid(
     let tile_crop = visible_crop_from_hvcc(hvcc_ref);
 
     let channels = if is_mono { 1 } else { 3 };
+    // Only stitch directly into the rotated frame for a complete grid with
+    // uniform tile geometry and sample layout. Each source column needs one
+    // slice per tile row. For very shallow tiles these descriptors alone can
+    // cost as much as the extra frame that this path would save.
+    let bytes_per_pixel = channels * if bit_depth == BitDepth::Eight { 1 } else { 2 };
+    let rotate_cw = (matches!(
+        grid.orientation,
+        Orientation::Rotate90 | Orientation::Rotate270
+    ) && rows * size_of::<&mut [u8]>() < out_h.saturating_mul(bytes_per_pixel)
+        && out_w.div_ceil(tile_w) == cols
+        && out_h.div_ceil(tile_h) == rows
+        && grid.tiles.len() == rows * cols
+        && grid_sps.is_some()
+        && grid
+            .tiles
+            .iter()
+            .all(|t| t.hvcc.is_empty() || t.hvcc == hvcc_ref))
+    .then_some(grid.orientation == Orientation::Rotate90);
 
     // Bundle everything a band needs so the (possibly parallel) worker closures
     // stay small and capture only a shared `&`.
@@ -2032,6 +2142,8 @@ fn decode_grid(
         color_enc: &color_enc,
         cols,
         out_w,
+        out_h,
+        rotate_cw,
         tile_w,
         tile_h,
         tile_crop_left: tile_crop.left,
@@ -2039,62 +2151,87 @@ fn decode_grid(
         channels,
     };
 
-    // Every tile owns a disjoint set of output scanline segments, so tiles are
-    // filled concurrently. The `pick` closure selects the source samples of
-    // the matching depth from each per-tile RGB/luma buffer.
-
-    let out_buf = if bit_depth == BitDepth::Eight {
-        let v = fill_grid_tiles::<u8>(
-            decoder,
-            out_w * out_h * channels,
-            rows,
-            &ctx,
-            &|b| match b {
+    let primary = || -> Result<_, DecodeError> {
+        let total = out_w * out_h * channels;
+        let pixels = if bit_depth == BitDepth::Eight {
+            let v = fill_grid_tiles::<u8>(decoder, total, rows, &ctx, &|b| match b {
                 ImageBuffer::Rgb8(s) | ImageBuffer::Luma8(s) => Some(s.as_slice()),
                 _ => None,
-            },
-        )?;
-        if is_mono {
-            ImageBuffer::Luma8(v)
+            })?;
+            if is_mono {
+                ImageBuffer::Luma8(v)
+            } else {
+                ImageBuffer::Rgb8(v)
+            }
         } else {
-            ImageBuffer::Rgb8(v)
-        }
-    } else {
-        let v = fill_grid_tiles::<u16>(
-            decoder,
-            out_w * out_h * channels,
-            rows,
-            &ctx,
-            &|b| match b {
+            let v = fill_grid_tiles::<u16>(decoder, total, rows, &ctx, &|b| match b {
                 ImageBuffer::Rgb16(s) | ImageBuffer::Luma16(s) => Some(s.as_slice()),
                 _ => None,
-            },
-        )?;
-        if is_mono {
-            ImageBuffer::Luma16(v)
+            })?;
+            if is_mono {
+                ImageBuffer::Luma16(v)
+            } else {
+                ImageBuffer::Rgb16(v)
+            }
+        };
+        let alpha = if decode_auxiliary_images && decoder.decodes_alpha() {
+            decode_alpha_plane(decoder, file, heif_file, out_w, out_h)?
         } else {
-            ImageBuffer::Rgb16(v)
-        }
+            None
+        };
+        Ok((pixels, alpha))
     };
 
-    let alpha = if decode_auxiliary_images && decoder.decodes_alpha() {
-        decode_alpha_plane(decoder, file, heif_file, out_w, out_h)?
+    // Let the same pool work on both grids. Join before orientation and
+    // check the primary result first, just as in the serial path.
+    let gain = heif_file
+        .gain_map
+        .as_ref()
+        .filter(|_| decode_auxiliary_images && decoder.decodes_gain_map());
+    let mut gain_map = Ok(None);
+    let (out_buf, alpha) = if decoder.threads() > 1
+        && gain.is_some_and(|g| matches!(g.image, heif::HeifImageSource::Grid(_)))
+    {
+        decoder.pool().scope(|scope| {
+            scope.spawn(|| gain_map = decode_gain_map(decoder, file, heif_file, true));
+            primary()
+        })?
     } else {
-        None
+        let image = primary()?;
+        if gain.is_some() {
+            gain_map = decode_gain_map(decoder, file, heif_file, true);
+        }
+        image
     };
-    let gain_map = if decode_auxiliary_images && decoder.decodes_gain_map() {
-        decode_gain_map(decoder, file, heif_file, true)?
+    let gain_map = gain_map?;
+    let oriented = if rotate_cw.is_some() {
+        let alpha = alpha
+            .map(|samples| {
+                rotate_sample_buf(
+                    samples,
+                    grid.output_width,
+                    grid.output_height,
+                    grid.orientation,
+                    Some(decoder.pool()),
+                )
+            })
+            .transpose()?;
+        OrientedImage {
+            width: grid.output_height,
+            height: grid.output_width,
+            pixels: out_buf,
+            alpha,
+        }
     } else {
-        None
+        apply_orientation(
+            out_w as u32,
+            out_h as u32,
+            out_buf,
+            alpha,
+            grid.orientation,
+            Some(decoder.pool()),
+        )?
     };
-    let oriented = apply_orientation(
-        out_w as u32,
-        out_h as u32,
-        out_buf,
-        alpha,
-        grid.orientation,
-        Some(decoder.pool()),
-    )?;
 
     Ok(DecodedImage {
         width: oriented.width,
@@ -2104,8 +2241,7 @@ fn decode_grid(
         gain_map,
         bit_depth,
         color: heif_file.primary.color.clone(),
-        // store grid.orientation so the caller knows what rotation was applied
-        // (pixels have already been rotated by apply_orientation above)
+        // Report the source orientation even when tiles were rotated during stitching.
         orientation: grid.orientation,
         content_light_level: heif_file.primary.cll,
         clean_aperture: heif_file.primary.clap,
@@ -2370,6 +2506,116 @@ mod tests {
             }
         }
         out
+    }
+
+    fn check_grid_rotation<const C: usize>() {
+        for (w, h, tw, th) in [
+            (1usize, 1usize, 4usize, 7usize),
+            (1, 14, 1, 5),
+            (24, 1, 7, 1),
+            (32, 64, 16, 32),
+            (91, 135, 35, 65),
+            (131, 107, 40, 53),
+        ] {
+            let src: Vec<u16> = (0..w * h * C).map(|i| i as u16).collect();
+            for orientation in [Orientation::Rotate90, Orientation::Rotate270] {
+                let cw = orientation == Orientation::Rotate90;
+                let mut dst = vec![0; src.len()];
+                let tiles = split_rotated_tile_segments(&mut dst, w, h, tw, th, C, cw);
+                let cols = w.div_ceil(tw);
+                for (i, mut lines) in tiles.into_iter().enumerate() {
+                    let (x0, y0) = (i % cols * tw, i / cols * th);
+                    let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                    let mut tile = Vec::new();
+                    for y in y0..y1 {
+                        tile.extend_from_slice(&src[(y * w + x0) * C..(y * w + x1) * C]);
+                    }
+                    assert_eq!(lines.len(), x1 - x0);
+                    assert!(lines.iter().all(|r| r.len() == (y1 - y0) * C));
+                    stitch_rotated::<u16, C>(&tile, &mut lines, cw);
+                }
+                assert_eq!(dst, rotate_reference::<C>(w, h, &src, orientation));
+            }
+        }
+    }
+
+    #[test]
+    fn grid_rotation_matches_full_frame() {
+        check_grid_rotation::<1>();
+        check_grid_rotation::<3>();
+    }
+
+    #[test]
+    fn tiled_gain_map_keeps_its_own_orientation_and_metadata() {
+        // Two 16x16 monochrome IDRs, solid 64 and 192, encoded with x265 at
+        // QP 0. The tiles share SPS/PPS and use one-byte NAL lengths.
+        let mut hvcc = vec![0; 22];
+        hvcc.extend_from_slice(&[
+            2, 33, 0, 1, 0, 36, 66, 1, 1, 4, 8, 0, 0, 3, 0, 159, 248, 0, 0, 3, 0, 0, 30, 194, 33,
+            22, 91, 170, 188, 46, 1, 0, 0, 3, 3, 232, 0, 0, 3, 3, 232, 8, 34, 0, 1, 0, 6, 68, 1,
+            193, 113, 129, 18,
+        ]);
+        let file = [
+            11, 40, 1, 172, 26, 224, 245, 99, 63, 217, 97, 188, 11, 40, 1, 172, 26, 224, 245, 92,
+            95, 217, 97, 188,
+        ];
+        let tile = |item_id, data_offset| heif::HeifItem {
+            item_id,
+            data_offset,
+            data_length: 12,
+            hvcc: hvcc.clone(),
+            display_w: 16,
+            display_h: 16,
+            color: ColorMetadata::default(),
+            orientation: Orientation::Normal,
+            cll: None,
+            clap: None,
+            pasp: None,
+            _is_alpha: false,
+        };
+        let grid = |orientation| heif::GridInfo {
+            rows: 1,
+            cols: 2,
+            output_width: 32,
+            output_height: 16,
+            tiles: vec![tile(1, 0), tile(2, 12)],
+            orientation,
+            color: ColorMetadata::default(),
+        };
+        let heif = heif::HeifFile {
+            primary: tile(1, 0),
+            grid: Some(grid(Orientation::Normal)),
+            has_alpha: false,
+            alpha: None,
+            has_gain_map: true,
+            gain_map: Some(heif::HeifGainMap {
+                image: heif::HeifImageSource::Grid(grid(Orientation::Rotate90)),
+                metadata: Some(vec![1, 2, 3]),
+            }),
+            exif: None,
+        };
+        let primary = heif.grid.as_ref().unwrap();
+        for threads in [1, 2] {
+            let decoder = Decoder::from_settings(HeicSettings::new().with_threads(threads));
+            let image = decode_grid(&decoder, &file, primary, &heif, true).unwrap();
+            assert_eq!((image.width, image.height), (32, 16));
+            let pixels = image.pixels.as_u8().unwrap();
+            assert!(pixels.chunks_exact(32).all(|row| row[0] < row[16]));
+            let gain = image.gain_map.unwrap();
+            assert_eq!((gain.width, gain.height), (16, 32));
+            assert_eq!(gain.orientation, Orientation::Rotate90);
+            assert_eq!(gain.metadata, Some(vec![1, 2, 3]));
+            let y = gain.y.as_u8().unwrap();
+            assert_eq!(y[..256], [64; 256]);
+            assert_eq!(y[256..], [192; 256]);
+
+            let plain = decode_grid(&decoder, &file, primary, &heif, false).unwrap();
+            assert!(plain.gain_map.is_none());
+            assert_eq!(plain.pixels.as_u8(), image.pixels.as_u8());
+            let disabled = decoder.with_decode_gain_map(false);
+            let plain = decode_grid(&disabled, &file, primary, &heif, true).unwrap();
+            assert!(plain.gain_map.is_none());
+        }
     }
 
     fn check_rotation<const C: usize>(pool: Option<&threadpool::ThreadPool>) {

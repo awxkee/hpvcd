@@ -28,6 +28,7 @@
  */
 
 use crate::decode::{SliceDeblock, qpc};
+use crate::error::DecodeError;
 use crate::exec::ExecContext;
 use crate::threadpool::{DisjointMut, ThreadPool, filter_workers, parallel_for_width};
 
@@ -98,33 +99,34 @@ pub(crate) struct DeblockScratch {
 }
 
 impl DeblockScratch {
-    pub(crate) fn new(
-        y_len: usize,
-        chroma_len: usize,
-        plane_heights: (usize, usize),
-        log2_ctb: u32,
-        sub_h: usize,
-    ) -> Self {
+    pub(crate) fn new(plane_heights: (usize, usize), log2_ctb: u32, sub_h: usize) -> Self {
         let (h, ch) = plane_heights;
         let ctb = 1usize << log2_ctb;
         let cband = (ctb / sub_h.max(1)).max(1);
         let band_capacity = h.div_ceil(ctb).max(ch.div_ceil(cband)) + 1;
         Self {
-            snap_y: Vec::with_capacity(y_len),
-            snap_cb: Vec::with_capacity(chroma_len),
-            snap_cr: Vec::with_capacity(chroma_len),
             bands: Vec::with_capacity(band_capacity),
+            // Only mixed PCM/TQB pictures need the full-plane snapshots.
+            ..Self::default()
         }
     }
 
     #[inline]
-    fn snapshot(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) {
-        self.snap_y.clear();
-        self.snap_y.extend_from_slice(y);
-        self.snap_cb.clear();
-        self.snap_cb.extend_from_slice(cb);
-        self.snap_cr.clear();
-        self.snap_cr.extend_from_slice(cr);
+    fn snapshot(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> Result<(), DecodeError> {
+        for (dst, src) in [
+            (&mut self.snap_y, y),
+            (&mut self.snap_cb, cb),
+            (&mut self.snap_cr, cr),
+        ] {
+            dst.clear();
+            dst.try_reserve_exact(src.len())
+                .map_err(|_| DecodeError::AllocationFailed {
+                    what: "deblocking snapshot",
+                    bytes: size_of_val(src),
+                })?;
+            dst.extend_from_slice(src);
+        }
+        Ok(())
     }
 }
 
@@ -281,79 +283,151 @@ pub(crate) fn luma_decision(beta: i32, tc: i32, g: impl Fn(usize, i32) -> i32) -
     }
 }
 
-fn luma_vertical_segment_params(
-    ctx: &DeblockCtx<'_>,
-    y: &[u16],
-    w: usize,
-    row0: usize,
-    row1: usize,
-    edge: usize,
-    s: usize,
-) -> Option<(LumaDecision, i32)> {
-    let mid = s + 1;
-    // Real TU/PU/CU edge with Bs>0 and not a disabled slice/tile/PCM/TQB
-    // boundary (§8.7.2). Mirrors the serial `deblock_bs_v` gate.
-    let bs = ctx.bs_v_at(edge, mid);
-    if bs == 0 {
+// For one slice without tile restrictions, only QP and boundary strength
+// vary across edges. Store the thresholds for both nonzero luma strengths.
+struct EdgeThresholds {
+    beta: i32,
+    tc: [i32; 2],
+    chroma: (i32, i32),
+}
+
+// QpY ranges from -6 * (bit_depth - 8) to 51. Cover all depths up to 12.
+const MIN_TABLE_QP: i32 = -24;
+type SliceTable = [EdgeThresholds; (52 - MIN_TABLE_QP) as usize];
+
+#[inline]
+fn luma_thresholds(qp: i32, sd: SliceDeblock, bs: u8, bd: u8) -> (i32, i32) {
+    let beta = (qp + 2 * sd.beta_offset_div2).clamp(0, 51);
+    let tc = (qp + 2 * (i32::from(bs) - 1) + 2 * sd.tc_offset_div2).clamp(0, 53);
+    (BETA[beta as usize] << (bd - 8), TC[tc as usize] << (bd - 8))
+}
+
+fn single_slice_table(ctx: &DeblockCtx<'_>) -> Option<SliceTable> {
+    let cells = ctx.gw * ctx.gh;
+    if !ctx.slice_idx.is_empty()
+        || ctx.tile_grid.is_some()
+        || ctx.bd > 12
+        || cells == 0
+        || ctx.qp_y_map.len() != cells
+        || ctx.edge_v.len() != cells
+        || ctx.edge_h.len() != cells
+        || ctx.bs_v.len() != cells
+        || ctx.bs_h.len() != cells
+    {
         return None;
     }
-    let bs = bs as i32;
-    let sd = ctx.slice_deblock_at(edge, mid);
+    let sd = ctx.slice_deblock_at(0, 0);
+    if sd.disabled
+        || !(-6..=6).contains(&sd.beta_offset_div2)
+        || !(-6..=6).contains(&sd.tc_offset_div2)
+        || !(-12..=12).contains(&ctx.cb_qp_offset)
+        || !(-12..=12).contains(&ctx.cr_qp_offset)
+    {
+        return None;
+    }
+    Some(std::array::from_fn(|i| {
+        let qp = i as i32 + MIN_TABLE_QP;
+        let (beta, tc1) = luma_thresholds(qp, sd, 1, ctx.bd);
+        let (_, tc2) = luma_thresholds(qp, sd, 2, ctx.bd);
+        EdgeThresholds {
+            beta,
+            tc: [tc1, tc2],
+            chroma: chroma_tcs(ctx, qp, sd.tc_offset_div2 * 2),
+        }
+    }))
+}
+
+#[inline(always)]
+fn edge_thresholds<const VERTICAL: bool, const CHROMA: bool>(
+    ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
+    x: usize,
+    y: usize,
+) -> Option<(i32, i32)> {
+    let min_bs = if CHROMA { 2 } else { 1 };
+    if let Some(table) = table {
+        let g = (y / 4) * ctx.gw + x / 4;
+        let (flags, bs, delta) = if VERTICAL {
+            (ctx.edge_v, ctx.bs_v, 1)
+        } else {
+            (ctx.edge_h, ctx.bs_h, ctx.gw)
+        };
+        if !flags[g] || bs[g] < min_bs {
+            return None;
+        }
+        // All visited edges are on the 8-sample grid. P is the preceding
+        // cell in the same row or column, and Q is the current cell.
+        let p = i32::from(ctx.qp_y_map[g - delta]);
+        let q = i32::from(ctx.qp_y_map[g]);
+        let qp = (p + q + 1) >> 1;
+        let t = &table[(qp - MIN_TABLE_QP) as usize];
+        return Some(if CHROMA {
+            t.chroma
+        } else {
+            (t.beta, t.tc[usize::from(bs[g] == 2)])
+        });
+    }
+    let bs = if VERTICAL {
+        ctx.bs_v_at(x, y)
+    } else {
+        ctx.bs_h_at(x, y)
+    };
+    if bs < min_bs {
+        return None;
+    }
+    let sd = ctx.slice_deblock_at(x, y);
     if sd.disabled {
         return None;
     }
-    let qp_p = ctx.qp_at(edge - 1, mid);
-    let qp_q = ctx.qp_at(edge, mid);
-    let avg_qp = (qp_p + qp_q + 1) >> 1;
-    // §8.7.2.5.3: Q indexes the tables at qPL (+offsets) without QpBdOffset; the
-    // looked-up β′/tC′ are then scaled to the sample bit depth. Mirrors the
-    // serial `apply_deblocking`.
-    let beta_prime = (avg_qp + sd.beta_offset_div2 * 2).clamp(0, 51);
-    // tc' = Q(qp + 2*(Bs-1) + tc_offset) (§8.7.2.5.3): Bs=2 adds 2, Bs=1 adds 0.
-    let tc_prime = (avg_qp + 2 * (bs - 1) + sd.tc_offset_div2 * 2).clamp(0, 53);
-    let bd_shift = (ctx.bd - 8) as u32;
-    let beta = BETA[beta_prime as usize] << bd_shift;
-    let tc = TC[tc_prime as usize] << bd_shift;
-    if tc == 0 {
+    let p = if VERTICAL {
+        ctx.qp_at(x - 1, y)
+    } else {
+        ctx.qp_at(x, y - 1)
+    };
+    let qp = (p + ctx.qp_at(x, y) + 1) >> 1;
+    Some(if CHROMA {
+        chroma_tcs(ctx, qp, sd.tc_offset_div2 * 2)
+    } else {
+        luma_thresholds(qp, sd, bs, ctx.bd)
+    })
+}
+
+#[inline]
+fn luma_vertical_segment_params(
+    ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
+    y: &[u16],
+    w: usize,
+    row0: usize,
+    edge: usize,
+    s: usize,
+) -> Option<(LumaDecision, i32)> {
+    let (beta, tc) = edge_thresholds::<true, false>(ctx, table, edge, s + 1)?;
+    if tc == 0 || beta == 0 {
         return None;
     }
-    // Decision from lines 0 and 3 (§8.7.2.5.3). Band-local row = global - row0.
+    let base = (s - row0) * w + edge - 4;
+    let first = &y[base..base + 8];
+    let last = &y[base + 3 * w..base + 3 * w + 8];
     let dec = luma_decision(beta, tc, |line, tap| {
-        let col = (edge as i32 + tap) as usize;
-        y[(s + line - row0) * w + col] as i32
+        let row = if line == 0 { first } else { last };
+        row[(4 + tap) as usize] as i32
     });
-    let _ = row1;
     (dec != LumaDecision::Skip).then_some((dec, tc))
 }
 
 #[inline]
 fn luma_horizontal_segment_params(
     ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
     y: &[u16],
     w: usize,
     row0: usize,
     edge: usize,
     scan: usize,
 ) -> Option<(LumaDecision, i32)> {
-    let mid = scan + 1;
-    let bs = ctx.bs_h_at(mid, edge);
-    if bs == 0 {
-        return None;
-    }
-    let bs = bs as i32;
-    let sd = ctx.slice_deblock_at(mid, edge);
-    if sd.disabled {
-        return None;
-    }
-    let qp_p = ctx.qp_at(mid, edge - 1);
-    let qp_q = ctx.qp_at(mid, edge);
-    let avg_qp = (qp_p + qp_q + 1) >> 1;
-    let beta_prime = (avg_qp + sd.beta_offset_div2 * 2).clamp(0, 51);
-    let tc_prime = (avg_qp + 2 * (bs - 1) + sd.tc_offset_div2 * 2).clamp(0, 53);
-    let bd_shift = (ctx.bd - 8) as u32;
-    let beta = BETA[beta_prime as usize] << bd_shift;
-    let tc = TC[tc_prime as usize] << bd_shift;
-    if tc == 0 {
+    let (beta, tc) = edge_thresholds::<false, false>(ctx, table, scan + 1, edge)?;
+    if tc == 0 || beta == 0 {
         return None;
     }
     let dec = luma_decision(beta, tc, |line, tap| {
@@ -365,7 +439,13 @@ fn luma_horizontal_segment_params(
 
 /// Luma vertical edges for the global rows `[row0, row1)`. Writes and reads only
 /// touch those rows, so `y` may be a band slice whose local row 0 is `row0`.
-fn luma_vertical(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize) {
+fn luma_vertical(
+    ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
+    y: &mut [u16],
+    row0: usize,
+    row1: usize,
+) {
     let w = ctx.w;
     let maxv = (1i32 << ctx.bd) - 1;
     let filter = ctx.exec.luma_deblock_vertical;
@@ -381,8 +461,8 @@ fn luma_vertical(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize) 
             if let Some(pair_filter) = pair_filter
                 && s + 8 <= row1
             {
-                let first = luma_vertical_segment_params(ctx, y, w, row0, row1, edge, s);
-                let second = luma_vertical_segment_params(ctx, y, w, row0, row1, edge, s + 4);
+                let first = luma_vertical_segment_params(ctx, table, y, w, row0, edge, s);
+                let second = luma_vertical_segment_params(ctx, table, y, w, row0, edge, s + 4);
                 match (first, second) {
                     (Some((d0, tc0)), Some((d1, tc1))) => {
                         pair_filter(y, w, edge, s, row0, d0, tc0, d1, tc1, maxv);
@@ -400,7 +480,7 @@ fn luma_vertical(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize) 
                     }
                 }
             }
-            if let Some((dec, tc)) = luma_vertical_segment_params(ctx, y, w, row0, row1, edge, s) {
+            if let Some((dec, tc)) = luma_vertical_segment_params(ctx, table, y, w, row0, edge, s) {
                 filter(y, w, edge, s, row0, dec, tc, maxv);
             }
             s += 4;
@@ -414,7 +494,13 @@ fn luma_vertical(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize) 
 /// their write spans do not overlap, so the pass is safe in-place; every row the
 /// filter reads for an edge inside this band is also inside this band because
 /// `horiz_bands` places boundaries at the row gap between neighboring edges.
-fn luma_horizontal(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize) {
+fn luma_horizontal(
+    ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
+    y: &mut [u16],
+    row0: usize,
+    row1: usize,
+) {
     let w = ctx.w;
     let h = ctx.h;
     let maxv = (1i32 << ctx.bd) - 1;
@@ -431,8 +517,8 @@ fn luma_horizontal(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize
             if let Some(pair_filter) = pair_filter
                 && scan + 8 <= w
             {
-                let first = luma_horizontal_segment_params(ctx, y, w, row0, edge, scan);
-                let second = luma_horizontal_segment_params(ctx, y, w, row0, edge, scan + 4);
+                let first = luma_horizontal_segment_params(ctx, table, y, w, row0, edge, scan);
+                let second = luma_horizontal_segment_params(ctx, table, y, w, row0, edge, scan + 4);
                 match (first, second) {
                     (Some((d0, tc0)), Some((d1, tc1))) => {
                         pair_filter(y, w, edge, scan, row0, d0, tc0, d1, tc1, maxv);
@@ -450,7 +536,9 @@ fn luma_horizontal(ctx: &DeblockCtx<'_>, y: &mut [u16], row0: usize, row1: usize
                     }
                 }
             }
-            if let Some((dec, tc)) = luma_horizontal_segment_params(ctx, y, w, row0, edge, scan) {
+            if let Some((dec, tc)) =
+                luma_horizontal_segment_params(ctx, table, y, w, row0, edge, scan)
+            {
                 filter(y, w, edge, scan, row0, dec, tc, maxv);
             }
             scan += 4;
@@ -817,50 +905,23 @@ fn chroma_tcs(ctx: &DeblockCtx<'_>, avg_qp_l: i32, tc_offset: i32) -> (i32, i32)
 }
 
 #[inline]
-fn chroma_vertical_segment_tc(ctx: &DeblockCtx<'_>, edge: usize, s: usize) -> Option<(i32, i32)> {
-    let mid = s + 1;
-    let qlx = edge * ctx.sub_w;
-    let qly = mid * ctx.sub_h;
-    // Chroma filters only where the co-located luma edge has Bs == 2.
-    if ctx.bs_v_at(qlx, qly) < 2 {
-        return None;
-    }
-    let lqx = qlx.min(ctx.w.saturating_sub(1));
-    let lqy = qly.min(ctx.h.saturating_sub(1));
-    let sd = ctx.slice_deblock_at(lqx, lqy);
-    if sd.disabled {
-        return None;
-    }
-    let lpx = qlx.saturating_sub(1).min(ctx.w.saturating_sub(1));
-    let qp_p = ctx.qp_at(lpx, lqy);
-    let qp_q = ctx.qp_at(lqx, lqy);
-    let avg_qp_l = (qp_p + qp_q + 1) >> 1;
-    Some(chroma_tcs(ctx, avg_qp_l, sd.tc_offset_div2 * 2))
+fn chroma_vertical_segment_tc(
+    ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
+    edge: usize,
+    s: usize,
+) -> Option<(i32, i32)> {
+    edge_thresholds::<true, true>(ctx, table, edge * ctx.sub_w, (s + 1) * ctx.sub_h)
 }
 
 #[inline]
 fn chroma_horizontal_segment_tc(
     ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
     edge: usize,
     scan: usize,
 ) -> Option<(i32, i32)> {
-    let mid = scan + 1;
-    let qlx = mid * ctx.sub_w;
-    let qly = edge * ctx.sub_h;
-    if ctx.bs_h_at(qlx, qly) < 2 {
-        return None;
-    }
-    let lqx = qlx.min(ctx.w.saturating_sub(1));
-    let lqy = qly.min(ctx.h.saturating_sub(1));
-    let sd = ctx.slice_deblock_at(lqx, lqy);
-    if sd.disabled {
-        return None;
-    }
-    let lpy = qly.saturating_sub(1).min(ctx.h.saturating_sub(1));
-    let qp_p = ctx.qp_at(lqx, lpy);
-    let qp_q = ctx.qp_at(lqx, lqy);
-    let avg_qp_l = (qp_p + qp_q + 1) >> 1;
-    Some(chroma_tcs(ctx, avg_qp_l, sd.tc_offset_div2 * 2))
+    edge_thresholds::<false, true>(ctx, table, (scan + 1) * ctx.sub_w, edge * ctx.sub_h)
 }
 
 /// Chroma vertical edges for chroma rows `[crow0, crow1)`. Like luma vertical,
@@ -868,6 +929,7 @@ fn chroma_horizontal_segment_tc(
 /// disjoint with no halo. Filters both Cb and Cr.
 fn chroma_vertical(
     ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
     cb: &mut [u16],
     cr: &mut [u16],
     crow0: usize,
@@ -885,8 +947,8 @@ fn chroma_vertical(
             if let Some(pair_filter) = pair_filter
                 && s + 8 <= crow1
             {
-                let first = chroma_vertical_segment_tc(ctx, edge, s);
-                let second = chroma_vertical_segment_tc(ctx, edge, s + 4);
+                let first = chroma_vertical_segment_tc(ctx, table, edge, s);
+                let second = chroma_vertical_segment_tc(ctx, table, edge, s + 4);
                 match (first, second) {
                     (Some((cb0, cr0)), Some((cb1, cr1))) => {
                         if cb0 != 0 || cb1 != 0 {
@@ -915,7 +977,7 @@ fn chroma_vertical(
                 }
             }
 
-            if let Some((tc_cb, tc_cr)) = chroma_vertical_segment_tc(ctx, edge, s) {
+            if let Some((tc_cb, tc_cr)) = chroma_vertical_segment_tc(ctx, table, edge, s) {
                 if tc_cb != 0 {
                     filter(cb, cw, edge, s, crow0, tc_cb, maxv_c);
                 }
@@ -934,6 +996,7 @@ fn chroma_vertical(
 /// chroma edges are 8 samples apart and write only `[e-1, e]`.
 fn chroma_horizontal(
     ctx: &DeblockCtx<'_>,
+    table: Option<&SliceTable>,
     cb: &mut [u16],
     cr: &mut [u16],
     crow0: usize,
@@ -955,8 +1018,8 @@ fn chroma_horizontal(
             if let Some(pair_filter) = pair_filter
                 && scan + 8 <= cw
             {
-                let first = chroma_horizontal_segment_tc(ctx, edge, scan);
-                let second = chroma_horizontal_segment_tc(ctx, edge, scan + 4);
+                let first = chroma_horizontal_segment_tc(ctx, table, edge, scan);
+                let second = chroma_horizontal_segment_tc(ctx, table, edge, scan + 4);
                 match (first, second) {
                     (Some((cb0, cr0)), Some((cb1, cr1))) => {
                         if cb0 != 0 || cb1 != 0 {
@@ -985,7 +1048,7 @@ fn chroma_horizontal(
                 }
             }
 
-            if let Some((tc_cb, tc_cr)) = chroma_horizontal_segment_tc(ctx, edge, scan) {
+            if let Some((tc_cb, tc_cr)) = chroma_horizontal_segment_tc(ctx, table, edge, scan) {
                 if tc_cb != 0 {
                     filter(cb, cw, edge, scan, crow0, tc_cb, maxv_c);
                 }
@@ -1104,7 +1167,7 @@ pub(crate) fn apply_deblocking(
     mut y: Vec<u16>,
     mut cb: Vec<u16>,
     mut cr: Vec<u16>,
-) -> DeblockPlanes {
+) -> Result<DeblockPlanes, DecodeError> {
     let ctb = 1usize << ctx.log2_ctb;
     let w = ctx.w;
     let cw = ctx.cw;
@@ -1113,11 +1176,13 @@ pub(crate) fn apply_deblocking(
     if suppress {
         // Every pass restores exempt samples from the same input picture.
         if (0..ctx.gw * ctx.gh).all(|grid| ctx.sample_suppressed(grid)) {
-            return DeblockPlanes { y, cb, cr };
+            return Ok(DeblockPlanes { y, cb, cr });
         }
-        scratch.snapshot(&y, &cb, &cr);
+        scratch.snapshot(&y, &cb, &cr)?;
     }
 
+    let table = single_slice_table(ctx);
+    let table = table.as_ref();
     // ---- Luma vertical: row bands, no halo, in place ----
     {
         if let Some(pool) = pool {
@@ -1127,11 +1192,11 @@ pub(crate) fn apply_deblocking(
             parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut band = y_dm.slice_mut(r0 * w..r1 * w);
-                luma_vertical(ctx, &mut band, r0, r1);
+                luma_vertical(ctx, table, &mut band, r0, r1);
             });
             y = y_dm.into_inner();
         } else {
-            luma_vertical(ctx, &mut y, 0, ctx.h);
+            luma_vertical(ctx, table, &mut y, 0, ctx.h);
         }
         if suppress {
             restore_luma(ctx, &mut y, &scratch.snap_y);
@@ -1147,11 +1212,11 @@ pub(crate) fn apply_deblocking(
             parallel_for_width(pool, width, bands.len(), |bi| {
                 let (r0, r1) = bands[bi];
                 let mut band = y_dm.slice_mut(r0 * w..r1 * w);
-                luma_horizontal(ctx, &mut band, r0, r1);
+                luma_horizontal(ctx, table, &mut band, r0, r1);
             });
             y = y_dm.into_inner();
         } else {
-            luma_horizontal(ctx, &mut y, 0, ctx.h);
+            luma_horizontal(ctx, table, &mut y, 0, ctx.h);
         }
         if suppress {
             restore_luma(ctx, &mut y, &scratch.snap_y);
@@ -1171,12 +1236,12 @@ pub(crate) fn apply_deblocking(
                 let (r0, r1) = bands[bi];
                 let mut cbb = cb_dm.slice_mut(r0 * cw..r1 * cw);
                 let mut crb = cr_dm.slice_mut(r0 * cw..r1 * cw);
-                chroma_vertical(ctx, &mut cbb, &mut crb, r0, r1);
+                chroma_vertical(ctx, table, &mut cbb, &mut crb, r0, r1);
             });
             cb = cb_dm.into_inner();
             cr = cr_dm.into_inner();
         } else {
-            chroma_vertical(ctx, &mut cb, &mut cr, 0, ctx.ch);
+            chroma_vertical(ctx, table, &mut cb, &mut cr, 0, ctx.ch);
         }
         if suppress {
             restore_chroma(ctx, &mut cb, &scratch.snap_cb);
@@ -1196,12 +1261,12 @@ pub(crate) fn apply_deblocking(
                 let (r0, r1) = bands[bi];
                 let mut cbb = cb_dm.slice_mut(r0 * cw..r1 * cw);
                 let mut crb = cr_dm.slice_mut(r0 * cw..r1 * cw);
-                chroma_horizontal(ctx, &mut cbb, &mut crb, r0, r1);
+                chroma_horizontal(ctx, table, &mut cbb, &mut crb, r0, r1);
             });
             cb = cb_dm.into_inner();
             cr = cr_dm.into_inner();
         } else {
-            chroma_horizontal(ctx, &mut cb, &mut cr, 0, ctx.ch);
+            chroma_horizontal(ctx, table, &mut cb, &mut cr, 0, ctx.ch);
         }
         if suppress {
             restore_chroma(ctx, &mut cb, &scratch.snap_cb);
@@ -1209,7 +1274,7 @@ pub(crate) fn apply_deblocking(
         }
     }
 
-    DeblockPlanes { y, cb, cr }
+    Ok(DeblockPlanes { y, cb, cr })
 }
 
 #[cfg(test)]
@@ -1341,6 +1406,56 @@ mod tests {
     }
 
     #[test]
+    fn single_slice_table_matches_per_edge_thresholds() {
+        let edges = [true; 9];
+        for bd in 8..=12 {
+            let min_qp = -6 * (i16::from(bd) - 8);
+            for chroma_idc in [1, 2, 3] {
+                for strength in [0, 1, 2] {
+                    let bs = [strength; 9];
+                    for qp in min_qp..=51 {
+                        let mut qps = [qp; 9];
+                        // Make the rounded average differ for each direction.
+                        qps[7] = (qp - 2).max(min_qp);
+                        qps[5] = (qp + 1).min(51);
+                        let mut c = ctx(&edges, &edges, &bs, &bs, &[], &[], &[], true, false);
+                        (c.w, c.h, c.gw, c.gh) = (12, 12, 3, 3);
+                        (c.bd, c.bd_c, c.chroma_idc) = (bd, bd, chroma_idc);
+                        (c.beta_offset, c.tc_offset) = (-4, 6);
+                        (c.cb_qp_offset, c.cr_qp_offset) = (-5, 9);
+                        c.qp_y_map = &qps;
+                        let table = single_slice_table(&c).unwrap();
+                        let cases = [
+                            edge_thresholds::<true, false>,
+                            edge_thresholds::<false, false>,
+                            edge_thresholds::<true, true>,
+                            edge_thresholds::<false, true>,
+                        ];
+                        for edge in cases {
+                            assert_eq!(edge(&c, Some(&table), 8, 8), edge(&c, None, 8, 8));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn table_requires_a_single_slice_and_complete_edge_maps() {
+        let edges = [true; 4];
+        let bs = [2; 4];
+        let mut c = ctx(&edges, &edges, &bs, &bs, &[], &[], &[], false, false);
+        c.qp_y_map = &[30; 4];
+        assert!(single_slice_table(&c).is_some());
+        c.slice_idx = &[0, 1, 0, 1];
+        assert!(single_slice_table(&c).is_none());
+        assert_eq!(edge_thresholds::<true, false>(&c, None, 4, 0), None);
+        c.slice_idx = &[];
+        c.bs_v = &[];
+        assert!(single_slice_table(&c).is_none());
+    }
+
+    #[test]
     fn bs_zero_when_not_a_real_edge() {
         // No edge flags set → nothing filtered even with a Bs value present.
         let edge = [false; 4];
@@ -1396,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn deblock_skips_only_when_every_coded_cell_is_exempt() {
+    fn deblock_snapshots_only_when_some_but_not_all_cells_are_exempt() {
         let edge = [false; 25];
         let bs = [0; 25];
         let owner = [0; 25];
@@ -1406,12 +1521,13 @@ mod tests {
         let mut pcm = [false; 25];
         pcm[24] = true;
 
-        for (tqb, pcm, pcm_disabled, skipped) in [
-            (&all[..], &[][..], false, true),
-            (&[][..], &all[..], true, true),
-            (&tqb[..], &pcm[..], true, true),
-            (&tqb[..], &pcm[..], false, false),
-            (&tqb[..24], &[][..], false, false),
+        for (tqb, pcm, pcm_disabled, needs_snapshot) in [
+            (&[][..], &[][..], false, false),
+            (&all[..], &[][..], false, false),
+            (&[][..], &all[..], true, false),
+            (&tqb[..], &pcm[..], true, false),
+            (&tqb[..], &pcm[..], false, true),
+            (&tqb[..24], &[][..], false, true),
         ] {
             let mut c = ctx(
                 &edge,
@@ -1428,9 +1544,15 @@ mod tests {
             let y = vec![7; c.w * c.h];
             let cb = vec![11; c.cw * c.ch];
             let cr = vec![19; c.cw * c.ch];
-            let mut scratch = DeblockScratch::default();
-            let out = apply_deblocking(None, &c, &mut scratch, y.clone(), cb.clone(), cr.clone());
-            assert_eq!(scratch.snap_y.is_empty(), skipped);
+            let mut scratch = DeblockScratch::new((c.h, c.ch), c.log2_ctb, c.sub_h);
+            assert_eq!(scratch.snap_y.capacity(), 0);
+            assert_eq!(scratch.snap_cb.capacity(), 0);
+            assert_eq!(scratch.snap_cr.capacity(), 0);
+            let out = apply_deblocking(None, &c, &mut scratch, y.clone(), cb.clone(), cr.clone())
+                .unwrap();
+            assert_eq!(!scratch.snap_y.is_empty(), needs_snapshot);
+            assert_eq!(!scratch.snap_cb.is_empty(), needs_snapshot);
+            assert_eq!(!scratch.snap_cr.is_empty(), needs_snapshot);
             assert_eq!(out.y, y);
             assert_eq!(out.cb, cb);
             assert_eq!(out.cr, cr);

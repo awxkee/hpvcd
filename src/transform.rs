@@ -608,10 +608,100 @@ impl DequantParams {
         self.clip_min == -32768 && self.clip_max == 32767
     }
 
+    #[cfg(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
+    ))]
     #[inline]
     pub(crate) fn clipped_max_abs(self, max_abs_level: i32) -> i64 {
         let clip_abs = self.clip_min.saturating_neg().max(self.clip_max);
         i64::from(max_abs_level.max(0)).min(clip_abs)
+    }
+}
+
+/// Shifts for a 16-bit dequantizing multiply, or `None` when a block needs a
+/// wider one.
+///
+/// With `shift` the rounding right shift left after powers of two are removed
+/// from the multiplier (negative for a left shift) and `max_factor` the
+/// largest odd multiplier, the result is
+/// `(level * factor + (1 << (shift - 1))) >> shift`. A rounding doubling
+/// multiply of `level << pre` by `factor << up` computes exactly that when
+/// `pre + up == 15 - shift`. The largest `up` that keeps the multiplier in i16
+/// leaves the smallest `pre`, and the result magnitude then stays below
+/// `max_abs_level << pre`, so the output needs no clipping either.
+#[cfg(any(
+    test,
+    all(feature = "neon", target_arch = "aarch64"),
+    all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
+    all(feature = "avx", target_arch = "x86_64"),
+))]
+#[inline]
+pub(crate) fn narrow_dequant_shifts(
+    max_factor: i64,
+    shift: i32,
+    max_abs_level: i32,
+) -> Option<(i32, i32)> {
+    let bits = (i64::BITS - max_factor.leading_zeros()) as i32;
+    if max_factor <= 0 || bits > 15 || shift > 15 {
+        return None;
+    }
+    let pre = (bits - shift).max(0);
+    if pre > 15 || max_abs_level < 0 || (i64::from(max_abs_level) << pre) > i64::from(i16::MAX) {
+        return None;
+    }
+    Some((pre, 15 - shift - pre))
+}
+
+/// A block that one 16-bit multiply per sample dequantizes exactly: levels
+/// shifted left by `pre`, times `entry * odd << up` with a rounding doubling
+/// multiply, where `entry` is the scaling-list value (1 without a list).
+#[cfg(any(
+    all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
+    all(feature = "avx", target_arch = "x86_64"),
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct NarrowDequant {
+    pub odd: i64,
+    pub pre: i32,
+    pub up: i32,
+}
+
+#[cfg(any(
+    all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
+    all(feature = "avx", target_arch = "x86_64"),
+))]
+impl DequantParams {
+    /// The 16-bit plan for a block whose levels stay within `max_abs_level`.
+    /// `max_coeff` is the largest scaling-list entry, `None` without a list.
+    #[inline]
+    pub(crate) fn narrow(
+        self,
+        max_coeff: Option<i64>,
+        max_abs_level: i32,
+    ) -> Option<NarrowDequant> {
+        // Without a list the neutral entry of 16 is folded into the factor.
+        let base = if max_coeff.is_some() {
+            self.factor / 16
+        } else {
+            self.factor
+        };
+        if !self.simd_i16_range()
+            || base <= 0
+            || self.shift < 1
+            || self.add != 1 << (self.shift - 1)
+        {
+            return None;
+        }
+        // Powers of two move into the rounding shift.
+        let powers_of_two = base.trailing_zeros();
+        let odd = base >> powers_of_two;
+        let (pre, up) = narrow_dequant_shifts(
+            odd.checked_mul(max_coeff.unwrap_or(1))?,
+            self.shift - powers_of_two as i32,
+            max_abs_level,
+        )?;
+        Some(NarrowDequant { odd, pre, up })
     }
 }
 
@@ -632,6 +722,16 @@ pub(crate) struct ScalingMatrix<'a> {
 }
 
 impl<'a> ScalingMatrix<'a> {
+    #[cfg(any(
+        all(feature = "neon", target_arch = "aarch64"),
+        all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
+        all(feature = "avx", target_arch = "x86_64"),
+    ))]
+    #[inline]
+    pub(crate) fn matrix_bytes(self) -> (&'a [u8; 64], u8) {
+        (self.coeffs, self.dc)
+    }
+
     #[inline]
     #[cfg(test)]
     pub(crate) fn new(coeffs: &'a [u8; 64], dc: u8, n: usize, flat_16: bool) -> Self {
@@ -689,7 +789,6 @@ impl<'a> ScalingMatrix<'a> {
         test,
         all(feature = "neon", target_arch = "aarch64"),
         all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
-        all(feature = "avx", target_arch = "x86_64"),
     ))]
     #[inline]
     pub(crate) fn coeffs4(self, idx: usize) -> [u8; 4] {
@@ -715,9 +814,7 @@ impl<'a> ScalingMatrix<'a> {
     /// Scale one aligned group of sixteen transform coefficients.
     #[cfg(any(
         test,
-        all(feature = "neon", target_arch = "aarch64"),
         all(feature = "sse", any(target_arch = "x86", target_arch = "x86_64")),
-        all(feature = "avx", target_arch = "x86_64"),
     ))]
     #[inline(always)]
     pub(crate) fn factors16(self, idx: usize, base_factor: i64) -> [[i32; 4]; 4] {
@@ -1442,6 +1539,70 @@ pub(crate) fn inv_transform_dst_into_scalar16(coeff: &[i16], bit_depth: u8, out:
     inv_transform_n_into::<4, i16>(coeff, &DST4, bit_depth, 15, 4, out);
 }
 
+/// Compare 16-bit dequantizers with the scalar code on levels within a bound
+/// the caller reports, as residual decoding does. Bounds on both sides of
+/// every narrow-multiply limit are covered.
+#[cfg(test)]
+pub(crate) fn check_dequant16_bounded(plain: DequantFn16, scaled: DequantScaledFn16) {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let coeff_sets: [[u8; 64]; 3] = [
+        std::array::from_fn(|i| (i * 137) as u8),
+        std::array::from_fn(|i| 1 + (i as u8 % 31)),
+        [255; 64],
+    ];
+    for n in [4, 8, 16, 32] {
+        for bd in [8u8, 10, 12] {
+            for qp in 0..=51 + 6 * (i32::from(bd) - 8) {
+                let params = dequant_params(n, qp, bd, false);
+                for bound_bits in 0..=16u32 {
+                    for edge in [-1i64, 0, 1] {
+                        let bound = ((1i64 << bound_bits) + edge).clamp(0, 40000) as i32;
+                        let levels: [i32; 1024] = std::array::from_fn(|i| match i % 7 {
+                            0 => bound,
+                            1 => -bound,
+                            _ => {
+                                let v = (next() % (2 * bound as u64 + 1)) as i32;
+                                v - bound
+                            }
+                        });
+                        let mut expected = [0; 1024];
+                        let mut actual = [0x5a5a; 1024];
+                        dequantize_into_scalar_i16(&levels, n, params, bound, &mut expected);
+                        plain(&levels, n, params, bound, &mut actual);
+                        assert_eq!(
+                            actual[..n * n],
+                            expected[..n * n],
+                            "plain n={n} qp={qp} bd={bd} bound={bound}"
+                        );
+                        let coeffs = &coeff_sets[(bound_bits as usize + qp as usize) % 3];
+                        let scaling = ScalingMatrix::new(coeffs, 200, n, false);
+                        dequantize_scaled_into_scalar_i16(
+                            &levels,
+                            n,
+                            params,
+                            scaling,
+                            bound,
+                            &mut expected,
+                        );
+                        scaled(&levels, n, params, scaling, bound, &mut actual);
+                        assert_eq!(
+                            actual[..n * n],
+                            expected[..n * n],
+                            "scaled n={n} qp={qp} bd={bd} bound={bound}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1929,5 +2090,28 @@ mod tests {
             crate::neon::dequantize_transform_skip_scaled_into_neon,
             crate::neon::dequantize_transform_skip_scaled_into_neon16,
         );
+    }
+
+    #[test]
+    fn narrow_dequant_shifts_keep_products_in_range() {
+        for max_factor in 1..=255 * 57i64 {
+            for shift in -20..=16 {
+                for max_abs in [0, 1, 2, 3, 63, 64, 255, 256, 4095, 32767, 32768, i32::MAX] {
+                    let Some((pre, up)) = super::narrow_dequant_shifts(max_factor, shift, max_abs)
+                    else {
+                        continue;
+                    };
+                    assert!((0..=15).contains(&pre) && up >= 0);
+                    assert_eq!(pre + up, 15 - shift);
+                    assert!(max_factor << up <= i64::from(i16::MAX));
+                    assert!(i64::from(max_abs) << pre <= i64::from(i16::MAX));
+                }
+            }
+        }
+        assert!(super::narrow_dequant_shifts(57, 5, -1).is_none());
+        // A multiplier of 256: the aligned factor is 1 << 14, so levels get
+        // nine bits of headroom less.
+        assert!(super::narrow_dequant_shifts(1, -8, 64).is_none());
+        assert_eq!(super::narrow_dequant_shifts(1, -8, 63), Some((9, 14)));
     }
 }
