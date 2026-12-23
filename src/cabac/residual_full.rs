@@ -657,6 +657,17 @@ fn residual_coding_detached(
     block
 }
 
+/// Bit j denotes the j-th significant coefficient in decoding order.
+/// Return the first greater1 position and the positions with a remaining
+/// level (§7.3.8.11). The first greater1 needs a remainder only if greater2
+/// is set. After the first eight coefficients every level has a remainder.
+#[inline(always)]
+fn coeff_level_masks(greater1: u16, greater2: bool) -> (u16, u16) {
+    let first = greater1 & greater1.wrapping_neg();
+    let remaining = if greater2 { greater1 } else { greater1 ^ first };
+    (first, remaining | 0xff00)
+}
+
 /// [`residual_coding`] on a detached engine. Inlined into it, so that the
 /// engine is a local of the one function that decodes the block's bins.
 #[allow(clippy::too_many_arguments)]
@@ -854,22 +865,17 @@ fn residual_coding_bins(
             g1_ctx[0] = run.model();
         }
         c1_carry = c1 as i32;
-        let first_gr1_idx = gr1_mask.trailing_zeros() as usize;
         // ── greater2 (only on first greater1 coeff) ──
-        let gr2 = if first_gr1_idx < 16 {
+        let gr2 = if gr1_mask != 0 {
             let ci = ctx_set as usize + if is_luma { 0 } else { 4 };
             dec.decode_bin(&mut ctx.coeff_abs_level_greater2[ci]) != 0
         } else {
             false
         };
 
-        // §7.3.8.11 escapeDataPresent becomes true when there is a second
-        // greater1 coefficient, when more than eight significant coefficients
-        // are present, or when greater2 is set.  With CABAC bypass alignment,
-        // both coeff_sign_flag and coeff_abs_level_remaining must start from an
-        // arithmetic range of exactly 256 (§9.3.1 / §9.3.4.3.6).
-        let escape_data_present = sig_len > 8 || gr1_mask.count_ones() > 1 || gr2;
-        if rext.bypass_alignment && escape_data_present {
+        // Align before the signs if any coefficient has a remaining level.
+        let (first_gr1, mut remaining) = coeff_level_masks(gr1_mask, gr2);
+        if rext.bypass_alignment && (sig_len > 8 || remaining & 0xff != 0) {
             dec.align_bypass();
         }
 
@@ -886,15 +892,12 @@ fn residual_coding_bins(
             && !rdpcm_active;
 
         // The hidden sign is always the final (lowest-scan-position) entry, so
-        // all coded signs form one contiguous bypass run.  Reverse once to make
-        // bit j correspond directly to significant entry j.
-        let sign_count = sig_len - sign_hidden as usize;
-        let coded_signs = dec.decode_bypass_run(sign_count as u32) as u16;
-        let sign_mask = if sign_count == 0 {
-            0
-        } else {
-            coded_signs.reverse_bits() >> (u16::BITS as usize - sign_count)
-        };
+        // all coded signs form one contiguous bypass run. Consume them in
+        // stream order from the top bit. Hiding requires two distinct
+        // significant positions, so there is always at least one coded sign.
+        let sign_count = sig_len as u32 - u32::from(sign_hidden);
+        debug_assert!((1..=16).contains(&sign_count));
+        let mut signs = dec.decode_bypass_run(sign_count) << (u32::BITS - sign_count);
         // ── coeff_abs_level_remaining + assemble ──
         // §9.3.3.13: with persistent Rice adaptation the sub-block's initial
         // Rice parameter comes from StatCoeff[sbType], and the first coded
@@ -912,15 +915,11 @@ fn residual_coding_bins(
             let pos = u16::BITS - 1 - sig_mask.leading_zeros();
             sig_mask ^= 1 << pos;
             let g1 = ((gr1_mask >> j) & 1) as i32;
-            let has_gr2 = j == first_gr1_idx;
-            let base = 1 + g1 + (has_gr2 && gr2) as i32;
-            // baseLevel == threshold → read remaining
-            let threshold = if j < 8 {
-                if has_gr2 { 3 } else { 2 }
-            } else {
-                1
-            };
-            let rem = if base == threshold {
+            let mut level = 1 + g1;
+            if remaining & 1 != 0 {
+                // At the first greater1 position the remaining flag
+                // already implies greater2.
+                level += ((first_gr1 >> j) & 1) as i32;
                 let rem = decode_remaining(dec, rice, rext.extended_precision, rext.bit_depth);
                 if rext.persistent_rice && first_rem_in_sb {
                     first_rem_in_sb = false;
@@ -934,7 +933,7 @@ fn residual_coding_bins(
                 // Rice parameter adaptation happens only when a remaining value
                 // is actually decoded (§9.3.3.2). Persistent-rice removes the
                 // cap of 4.
-                let level = base + rem as i32;
+                level += rem as i32;
                 if level > (3 << rice) {
                     rice = if rext.persistent_rice {
                         rice + 1
@@ -942,17 +941,15 @@ fn residual_coding_bins(
                         (rice + 1).min(4)
                     };
                 }
-                rem
-            } else {
-                0
-            };
-            let level = base + rem as i32;
+            }
+            remaining >>= 1;
             max_abs_level = max_abs_level.max(level);
 
             let (px, py) = pos_scan[pos as usize];
             let coeff_index = coeff_base + py * n + px;
             let xc = 4 * sbx + px;
-            let negative = ((sign_mask >> j) & 1) != 0;
+            let negative = (signs as i32) < 0;
+            signs <<= 1;
             coeffs[coeff_index] = if negative { -level } else { level };
             max_x = max_x.max(xc);
             abs_parity ^= level & 1;
@@ -976,7 +973,32 @@ fn residual_coding_bins(
 
 #[cfg(test)]
 mod tests {
-    use super::CoeffScratch;
+    use super::{CoeffScratch, coeff_level_masks};
+
+    #[test]
+    fn remaining_mask_matches_base_level_thresholds() {
+        for greater1 in 0u16..=255 {
+            for greater2 in [false, true] {
+                if greater1 == 0 && greater2 {
+                    continue;
+                }
+                let (first, remaining) = coeff_level_masks(greater1, greater2);
+                for j in 0..16 {
+                    let has_gr2 = j == greater1.trailing_zeros();
+                    let base = 1 + ((greater1 >> j) & 1) + u16::from(has_gr2 && greater2);
+                    let threshold = if j >= 8 {
+                        1
+                    } else if has_gr2 {
+                        3
+                    } else {
+                        2
+                    };
+                    assert_eq!(first & (1 << j) != 0, has_gr2);
+                    assert_eq!(remaining & (1 << j) != 0, base == threshold);
+                }
+            }
+        }
+    }
 
     /// However the previous block was marked, the next one starts all zero.
     #[test]
